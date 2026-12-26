@@ -238,7 +238,8 @@ after_instruction = false
 # Other Settings: the rows below the volume bars are drawn by ge_other_rows_draw
 # (Screen Ratio hidden, it is set from the window shape; Show Crosshair, Camera Bob
 # and Weapon Sway added) and a chosen row is remapped by ge_other_row_select
-# (ge_native_menu.cpp). Audio Settings also shows the Linux audio output selector.
+# (ge_native_menu.cpp). On Audio Settings (the same page) the volume bars show, and
+# Speakers, Bass in Stereo and Mute When Unfocused below them (drawn and chosen here too).
 [[midasm_hook]]
 address = 0x820FE53C
 name = "ge_other_rows_draw"
@@ -258,7 +259,7 @@ registers = ["r4"]
 after_instruction = false
 # Audio Settings / Other Settings share this page: the hovered row once the game
 # has worked it out (Other Settings has no volume bars to drag; Audio Settings
-# has a Linux-only output row below them).
+# has the bars and our three audio rows below them).
 [[midasm_hook]]
 address = 0x820F1E3C
 name = "ge_other_hover"
@@ -354,6 +355,35 @@ name = "ge_other_update"
 registers = ["r25"]
 after_instruction = false
 jump_address_on_true = 0x820F2290
+# Main menu row 3 (was Leaderboards, hidden) opens the Mods page: r11 = the menu.
+[[midasm_hook]]
+address = 0x820F77D4
+name = "ge_open_mods"
+registers = ["r11"]
+after_instruction = false
+# ...and is drawn in full, not greyed out: r3 = row r26 is available.
+[[midasm_hook]]
+address = 0x820F7A64
+name = "ge_mods_row_lit"
+registers = ["r3", "r26"]
+after_instruction = false
+# Mods > Ammo Pickups: f0 = the difficulty's ammo multiplier, just loaded, f13 =
+# the ammo it multiplies. A loose magazine, a weapon, and an ammo box.
+[[midasm_hook]]
+address = 0x820DBFA4
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820DC0C0
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E19F8
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
 # Main menu ACHIEVEMENTS (relabelled PC SETTINGS) opens the PC menu.
 [[midasm_hook]]
 address = 0x8235D798
@@ -1057,4 +1087,53 @@ after_instruction = true
 address = 0x820B33B0
 name = "ge_wide_health_bars"
 registers = ["f3", "f4"]
+after_instruction = false
+
+# Online co-op (ge_coop.cpp): the AI scripts' "guard on screen" (0x42, the
+# prop's flags just read into r11) and "my room on screen" (0x43, r3 the room,
+# r11 its flag) also count what the other players' PCs show.
+[[midasm_hook]]
+address = 0x82132B84
+name = "ge_coop_ai_chr_on_screen"
+registers = ["r22", "r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82132BC0
+name = "ge_coop_ai_room_on_screen"
+registers = ["r3", "r11"]
+after_instruction = true
+# "Is Bond dead" (0xEB, r11 the player's +480 just read): in online co-op only
+# when no Bond is up and none can come back.
+[[midasm_hook]]
+address = 0x821359D4
+name = "ge_coop_ai_bond_dead"
+registers = ["r11"]
+after_instruction = true
+# A closing scene's sound (0xC4), camera switch (0xD5) and fades (0xDA, 0xDB) in
+# a guard's script (r22 the guard, r31 the command): the guests get them too.
+[[midasm_hook]]
+address = 0x82134D90
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82135370
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x8213567C
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x821356B4
+name = "ge_coop_ai_scene_command"
+registers = ["r22", "r31"]
+after_instruction = false
+# A level script's "trigger explosions around Bond" (0xF6): the countdown is over
+[[midasm_hook]]
+address = 0x82135C28
+name = "ge_coop_ai_blown_up"
+registers = ["r31"]
 after_instruction = false

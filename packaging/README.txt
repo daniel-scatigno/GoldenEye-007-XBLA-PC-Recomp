@@ -74,12 +74,18 @@ same time:
   Tab               Objectives / scores
   Arrow keys        D-pad
 
-In the menus the mouse moves the game's crosshair, E selects (the A button)
-and Esc or right click goes back. Keys can be changed in Help & Options > Keyboard & Mouse, or on the
-watch's Keyboard Controls page during a mission.
+In the menus the mouse moves the game's crosshair anywhere in the window,
+E selects (the A button) and Esc or right click goes back. Keys can be
+changed in Help & Options > Keyboard & Mouse, or on the watch's Keyboard
+Controls page during a mission.
 
 SETTINGS
 --------
+
+Mods on the main menu changes how single player missions play:
+  Ammo Pickups       0.5x, 1x (the game's own), 2x or 3x the ammo from weapons,
+                     magazines and ammo boxes, on top of what the difficulty
+                     gives. Not used in multiplayer or co-op.
 
 Help & Options on the main menu holds the PC settings:
   Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,
@@ -114,11 +120,16 @@ Help & Options on the main menu holds the PC settings:
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
-  Audio Settings     music volume and sound effects volume
+  Audio Settings     music volume and sound effects volume, Speakers
+                     (Surround, Stereo or Mono), Bass in Stereo (adds the
+                     bass channel to stereo and mono sound) and Mute When
+                     Unfocused (no sound while you are in another window)
   Online Settings    LAN Address (which network LAN play uses), this PC's
                      address and the player name (see MULTIPLAYER)
-  Other Settings     the game's own options, Camera Bob (turn off the head
-                     bob while walking), Weapon Sway and Run Setup Again.
+  Other Settings     the game's own options, Show Crosshair (a small dot at
+                     the centre of the screen when not aiming), Camera Bob
+                     (turn off the head bob while walking), Weapon Sway and
+                     Run Setup Again.
                      Weapon Sway on (the original feel) lets the gun drift
                      as you turn, and shots go where it points, not always
                      to the centre of the screen; off keeps both centred
@@ -155,14 +166,24 @@ Joining: Main menu > Multiplayer > LAN or Virtual LAN > Join Match. The
 In the lobby the host points the crosshair at the START tab and presses A
 (E on the keyboard) once everyone has joined.
 
+Co-op missions (Experimental): two to four players can play the solo
+missions together, each on their own PC. The host selects
+"Co-op (Experimental): Off" on the match settings page to turn it on, then
+picks the mission, difficulty, respawns and shared or separate pickups. Every
+player needs the same version. Please report what goes wrong, with the log
+from each PC.
+
 Still no matches?
   - Check Help & Options > Online Settings > This PC's Address. On
     Automatic the game picks a Radmin VPN or Hamachi network itself. For
     other virtual LANs, or if it shows the wrong network, set LAN Address
     to your virtual LAN (the game restarts when you leave the page).
     Playing on a home network while Radmin VPN or Hamachi is connected?
-    Disconnect it, or set LAN Address to the home network on that PC.
-  - The game talks over UDP ports 1000 and 1001. Other firewall or
+    When every PC has 0.9.9 or later, the players find an address that works
+    by themselves; if a match still can't be joined, disconnect it, or set
+    LAN Address to the home network on that PC.
+  - The game talks over UDP ports 1000 and 1001 (31000 and 31001 on Linux),
+    and 41007 for co-op missions. Other firewall or
     antivirus programs must allow those too.
   - Each start writes a log in resources\runtime\logs. The [lan-check]
     lines show this PC's networks and its Windows Firewall rules for the

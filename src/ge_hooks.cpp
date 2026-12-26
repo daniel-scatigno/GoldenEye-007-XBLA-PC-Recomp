@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include "ge_init.h"   // PPCRegister/PPCContext + generated function decls
 #include "ge_gpu_detect.h"  // DisplayRefreshHz
 #include <rex/cvar.h>  // REXCVAR_* (mouse-look settings)
+#include <rex/audio/downmix.h>  // SetOutputFocused (Mute When Unfocused)
 #include <rex/logging/api.h>  // FlushLogging (crash / closing lines)
 #include <rex/kernel/xam/ge_online_control.h>  // GeNetworkGameActive
 #include <rex/ui/keybinds.h>     // ParseVirtualKey (keyboard rebinding)
@@ -44,6 +46,7 @@
 #include <cstdlib>
 #include "ge_win32_compat.h"  // <windows.h>, or its SDL3 stand-in elsewhere
 #include "ge_guest_memory.h"  // E0HostOffset
+#include "ge_paths.h"         // DataRoot
 #if defined(_WIN32)
 #include <shellapi.h>  // ShellExecuteW (WIN32_LEAN_AND_MEAN excludes it)
 #include <winevt.h>    // EvtQuery: Windows' crash records, copied into the log
@@ -818,16 +821,17 @@ constexpr DamFix kDamFixes[] = {{kDamSpike, sizeof(kDamSpike)}, {kDamBand, sizeo
 // regions. Linux: the readable mappings (/proc/self/maps), and in them only
 // the pages already in memory (mincore): guest memory is a shared memory file
 // there, and reading a page nobody has written would add it to the file. Other
-// systems: none, so those fixes don't run there.
+// systems: none, so those fixes don't run there. writable_only leaves out the
+// parts that can't be written at the moment.
 template <typename Fn>
-void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn) {
+void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn, bool writable_only = false) {
 #if defined(_WIN32)
   while (p < end) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
     uint8_t* const region_end = std::min(end, static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize);
     const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-                          (mbi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE));
+                          (mbi.Protect & (PAGE_READWRITE | (writable_only ? 0 : PAGE_READONLY) | PAGE_EXECUTE_READWRITE));
     if (readable) fn(p, region_end);
     p = region_end;
   }
@@ -841,8 +845,11 @@ void ge_for_each_readable(uint8_t* p, uint8_t* const end, Fn&& fn) {
       line_start = std::strchr(line, '\n') != nullptr;  // long lines come in parts
       unsigned long from = 0, to = 0;
       char perms[5] = {};
-      if (at_start && std::sscanf(line, "%lx-%lx %4s", &from, &to, perms) == 3 && perms[0] == 'r') {
-        ranges.emplace_back(from, to);
+      if (at_start && std::sscanf(line, "%lx-%lx %4s", &from, &to, perms) == 3 && perms[0] == 'r' &&
+          (!writable_only || perms[1] == 'w')) {
+        // The GPU caches' write watches split the mapping: join the pieces again.
+        if (!ranges.empty() && ranges.back().second == from) ranges.back().second = to;
+        else ranges.emplace_back(from, to);
       }
     }
     std::fclose(maps);
@@ -2058,10 +2065,10 @@ void ge_hook_830E0670(PPCRegister& r3, PPCRegister& r11, PPCRegister& r28) {
 // branch cross-function -> REX_FATAL when the loop ran, e.g. at the main menu.)
 bool ge_hook_830E0630(PPCRegister& r30) {
   r30.u32 = r30.u32 + 1;
-  // Rows 3 (Leaderboards) and 6 (Unlock Full Game) were already hidden; row 4
-  // (Achievements, a XAM stub on PC) is hidden too. PC settings live under
-  // Help & Options instead.
-  while (r30.s32 == 3 || r30.s32 == 4 || r30.s32 == 6) r30.u32 = r30.u32 + 1;
+  // Row 6 (Unlock Full Game) was already hidden; row 4 (Achievements, a XAM stub
+  // on PC) is hidden too. PC settings live under Help & Options instead. Row 3
+  // was Leaderboards, also hidden: it is Mods now (ge_main_menu_rows).
+  while (r30.s32 == 4 || r30.s32 == 6) r30.u32 = r30.u32 + 1;
   // 0x820F7750: cmpwi r30,8 ; 0x820F7754: blt loc_820F768C (loop) else exit.
   return r30.s32 < 8;
 }
@@ -2107,11 +2114,12 @@ bool ge_debug_gate(PPCRegister& r30, PPCRegister& r31) {
 // F2  sub_820F7968: r26 0..8 loop. sub_820F7968 = prologue only (codegen sets
 // constants + r26=0). ge_f2_driver fires after the last prologue instruction
 // (0x820F79EC, after, return) and drives the loop:
-//   do { body; r26++; if(r26==3||r26==6) r26++; } while (r26 < 8); epilogue
+//   do { body; r26++; if(r26==4||r26==6) r26++; } while (r26 < 8); epilogue
 // ge_body_820F79F0 = 0x820F79F0..0x820F7CFC (one iteration). Its skip branch
 // (0x820F7A2C: clrlwi r11,r3,24; cmplwi r11,0; beq loc_820F7D00) becomes a
 // return from the body via ge_f2_skip (return_on_true).
 void ge_main_menu_version();  // ge_native_menu.cpp
+void ge_main_menu_rows(uint8_t* base);  // ge_native_menu.cpp
 void ge_backdrop_tick(bool front_end);  // ge_native_menu.cpp
 void ge_controller_tick();              // ge_native_menu.cpp
 bool ge_f2_skip(PPCRegister& r3) {
@@ -2119,10 +2127,11 @@ bool ge_f2_skip(PPCRegister& r3) {
 }
 void ge_f2_driver(PPCRegister& r26) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  ge_main_menu_rows(base);
   for (;;) {
     ge_body_820F79F0(*ctx, base);                 // 0x820F79F0 one iteration
     r26.u32 = r26.u32 + 1;                         // 0x830E06B0 increment
-    while (r26.s32 == 3 || r26.s32 == 4 || r26.s32 == 6) r26.u32 = r26.u32 + 1;
+    while (r26.s32 == 4 || r26.s32 == 6) r26.u32 = r26.u32 + 1;
     if (r26.s32 >= 8) break;                       // 0x820F7D08 blt not taken
   }
   if (LD32(base, 0x8272B35Cu) == 7u) ge_main_menu_version();  // version, bottom left
@@ -2588,6 +2597,7 @@ LRESULT CALLBACK GeRawWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_TIMER) {
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
     ge_update_mouse_capture();
     return 0;
   }
@@ -2705,6 +2715,7 @@ void ge_mouse_thread() {
   SDL_AddEventWatch(ge_mouse_event_watch, nullptr);
   REXKRNL_INFO("GEMOUSE thread up: SDL event watch");
   for (;;) {  // ~60Hz capture-state poll, like the Windows timer
+    rex::audio::SetOutputFocused(ge_game_has_focus());  // Mute When Unfocused
     ge_update_mouse_capture();
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
@@ -3673,6 +3684,7 @@ bool ge_menu_cursor_from_pointer(uint8_t* base) {
   return true;
 }
 
+namespace ge::coop { bool SpectateMouse(float dx, float dy); }  // ge_coop_spectate.cpp
 void ge_mouse_camera(uint8_t* base) {
   // Persistent state (= GoldeneyeGame member vars in xenia).
   static uint32_t prev_pause = 0, prev_disabled = 0, prev_aim_mode = 0;
@@ -3703,6 +3715,11 @@ void ge_mouse_camera(uint8_t* base) {
     STF32(base, GE_MENU_XY, menuX);
     STF32(base, GE_MENU_XY + 4, menuY);
   }
+
+  // Online co-op spectating: the mouse turns the camera behind a teammate and
+  // the free camera (ge_coop_spectate.cpp).
+  if (base[0x830CAEA0u] != 0 && ge::coop::SpectateMouse(mdx * sensitivity, (invert_y ? -mdy : mdy) * sensitivity))
+    return;
 
   // Target the LOCAL player. Online uses Xbox System Link, where each console
   // controls its OWN Bond at a session-global index (host = players[0], clients =
@@ -4392,6 +4409,79 @@ bool ge_egypt_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Egyptian's palm trees, remastered graphics: Rare's background has the leaves'
+// texture but not the trunk's, only a stand-in: a 16x16 magenta checker, plain
+// 32-bit colour this time. It shows as a purple top above the temple's walls. The
+// multiplayer Temple has the same palm (Palm_Tall) with its bark, 256x512 and
+// 32-bit too. That picture is read from the player's own copy of Temple's file
+// and given to Egyptian's trunks. The file stores it as the GPU wants it, so it
+// is only copied. Classic mode has no palms.
+REXCVAR_DEFINE_BOOL(ge_egypt_palm_trunks, true, "Video",
+                    "Egyptian: draw the palm trunks the game left untextured with the multiplayer Temple's bark");
+namespace {
+uint32_t ge_egypt_build_trunk_texture(uint8_t* base, uint32_t placeholder) {
+  constexpr long kFileOffset = 0x2164C8;     // the bark in new\background\multitemple\default.bin
+  constexpr uint32_t kBytes = 256 * 512 * 4;  // no smaller levels, as in Temple
+  constexpr uint32_t kHash = 0x46D9A7A9u;    // ge_tex_hash of it
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint8_t> bark(kBytes);
+  const auto path = ge::DataRoot() / "assets" / "files" / "new" / "background" / "multitemple" / "default.bin";
+  std::ifstream file(path, std::ios::binary);
+  file.seekg(kFileOffset);
+  file.read(reinterpret_cast<char*>(bark.data()), std::streamsize(kBytes));
+  uint32_t hash = 0x811C9DC5u;
+  for (uint32_t i = 0; i < 256; ++i) hash = (hash ^ bark[i]) * 0x01000193u;
+  if (!file || hash != kHash) {
+    REXKRNL_WARN("GEPALM no bark in the multiplayer Temple's file (hash {:08X})", hash);
+    return 0;
+  }
+  auto* memory = rex::system::kernel_state()->memory();
+  const uint32_t data = memory->SystemHeapAlloc(kBytes + 0x1000, 0x1000, rex::memory::kSystemHeapPhysical);
+  const uint32_t obj = memory->SystemHeapAlloc(0x80);
+  if (data < 0xE0000000u || !obj) {
+    REXKRNL_WARN("GEPALM no memory for the bark ({:08X} {:08X})", data, obj);
+    return 0;
+  }
+  std::memcpy(base + data + ge::E0HostOffset(), bark.data(), kBytes);
+  // The placeholder's object (same format, no smaller levels), with Temple's
+  // pitch (256 / 32, bits 22-30), the new address and the size.
+  for (uint32_t i = 0; i < 64; i += 4) ST32(base, obj + i, LD32(base, placeholder + i));
+  ST32(base, obj + 28, (LD32(base, placeholder + 28) & ~0x7FC00000u) | (8u << 22));
+  ST32(base, obj + 32, data | (LD32(base, placeholder + 32) & 0xFFFu));
+  ST32(base, obj + 36, (511u << 13) | 255u);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  REXKRNL_INFO("GEPALM trunk texture {:08X} (data {:08X}) for {:08X} in {:.1f} ms", obj, data, placeholder, ms);
+  return obj;
+}
+}  // namespace
+bool ge_egypt_palm_set_texture(uint8_t* base, PPCRegister& r5) {
+  constexpr uint32_t kChecker = 0xA642DA85u;  // the stand-in
+  static std::unordered_map<uint32_t, bool> is_trunk;  // object -> is it the stand-in
+  static uint32_t stage_seen = 0, bark = 0;            // (built once, kept for later visits)
+  static bool build_failed = false;
+  const uint32_t tex = r5.u32;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    is_trunk.clear();
+  }
+  if (stage != 0x20u || build_failed || !REXCVAR_GET(ge_egypt_palm_trunks)) return false;
+  auto it = is_trunk.find(tex);
+  if (it == is_trunk.end()) {
+    const GeTexInfo t = ge_tex_info(base, tex);
+    const bool match = t.fmt == 6 && t.data && t.width == 16 && t.height == 16 && ge_tex_hash(base, t) == kChecker;
+    it = is_trunk.emplace(tex, match).first;
+  }
+  if (!it->second || base[0x82F0DF11u] != 0) return false;
+  if (!bark) {
+    bark = ge_egypt_build_trunk_texture(base, tex);
+    build_failed = !bark;
+    if (!bark) return false;
+  }
+  r5.u64 = bark;
+  return true;
+}
+
 // Aztec, remastered graphics (#44): Rare's unfinished background left five
 // materials without a texture, so the game binds its missing-texture checker
 // (magenta) for them: the hanging plants over the corridors after the drop
@@ -4712,8 +4802,45 @@ bool ge_aztec_door_set_texture(uint8_t* base, PPCRegister& r5) {
   return true;
 }
 
+// Train, remastered graphics: the locomotive's lower inner walls, seen through
+// the openings in its skirt on the way to the exit and in the ending, have no
+// texture in Rare's data. The game binds its 4x4 stand-in (plain magenta) and
+// never sets the material's UV scale. Classic has grey panels with an oval
+// badge there. This gives the plate of the level's own remastered textures that
+// looks like them (riveted steel with the badge) for that draw, or 0. `bound` is
+// the texture set on sampler 0, `before` the one set before it: the walls are
+// drawn with the level, so it leads to the level's table (objects 0x80 apart).
+// The draw itself is in ge_native_gpu.cpp (sub_8219A6A0).
+REXCVAR_DEFINE_BOOL(ge_fix_train_walls, true, "Video",
+                    "Train: steel plates on the locomotive's lower walls, which the game left untextured (magenta)");
+uint32_t ge_train_wall_plate(uint8_t* base, uint32_t bound, uint32_t before) {
+  constexpr uint32_t kPlate = 0x7E60A0E0u;  // 128x128 DXT1
+  static uint32_t stage_seen = 0, plate = 0, searched = 0;
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage != stage_seen) {  // a new level: its textures are new objects
+    stage_seen = stage;
+    plate = searched = 0;
+  }
+  if (stage != 0x19u || base[0x82F0DF11u] != 0 || !bound || !before || !REXCVAR_GET(ge_fix_train_walls)) return 0;
+  const GeTexInfo t = ge_tex_info(base, bound);
+  if (t.fmt != 6 || t.width != 4 || t.height != 4 || !t.data) return 0;
+  for (uint32_t i = 0; i < 16; i += 4) {
+    if (LD32(base, t.data + i) != 0xFFFF00FFu) return 0;
+  }
+  if (plate || searched == before) return plate;
+  searched = before;
+  for (int k = -64; k <= 64 && !plate; ++k) {
+    const uint32_t other = before + uint32_t(k * 0x80);
+    const GeTexInfo o = ge_tex_info(base, other);
+    if (o.fmt == 18 && o.width == 128 && o.height == 128 && o.data && ge_tex_hash(base, o) == kPlate) plate = other;
+  }
+  if (plate) REXKRNL_INFO("GETRAINWALLS stand-in {:08X} -> plate {:08X}", bound, plate);
+  return plate;
+}
+
 void ge_jungle_set_texture(PPCRegister& r5) {
   if (r5.u32 && ge_egypt_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
+  if (r5.u32 && ge_egypt_palm_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_door_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   if (r5.u32 && ge_aztec_set_texture(rex::system::kernel_state()->memory()->virtual_membase(), r5)) return;
   // The level's checker objects (it has two) and the leaf each one becomes.
@@ -5224,6 +5351,7 @@ float g_test_menu_x = 0.f, g_test_menu_y = 0.f;
 bool g_test_kill_other = false;
 bool g_test_die = false;  // test pipe: "DIE" kills this PC's player (ge_view_turn_begin)
 int g_test_hurt = 0;  // test pipe: "HURT=n" hits this PC's player for n/100 (ge_view_turn_begin)
+float g_test_harm = 0.f;  // test pipe: "HARM=x" damages this PC's player as a guard's shot would (online: told to all)
 int g_test_fire = 0;  // test pipe: "FIRE=n" pulls the right trigger n times (12 polls each)
 int g_test_mouse_dx = 0, g_test_mouse_dy = 0, g_test_mouse_polls = 0;  // test pipe: "MOUSE=dx,dy,polls"
 
@@ -5343,7 +5471,7 @@ void ge_script_read_new_lines() {
         }
         if (word.rfind("POKE8=", 0) == 0) {  // test: POKE8=address,value (hex) writes one guest byte
           unsigned addr = 0, value = 0;
-          if (std::sscanf(word.c_str() + 6, "%x,%x", &addr, &value) == 2 && addr >= 0x82000000u && addr < 0x84000000u) {
+          if (std::sscanf(word.c_str() + 6, "%x,%x", &addr, &value) == 2 && addr >= 0x40000000u && addr < 0x84000000u) {  // heap (player structs) too
             rex::system::kernel_state()->memory()->virtual_membase()[addr] = uint8_t(value);
             REXKRNL_INFO("GESCRIPT poke {:08X} = {:02X}", addr, value);
           }
@@ -5364,6 +5492,10 @@ void ge_script_read_new_lines() {
         }
         if (word.rfind("HURT=", 0) == 0) {  // test: a hit of n/100 on this PC's player (damage HUD)
           g_test_hurt = std::atoi(word.c_str() + 5);
+          continue;
+        }
+        if (word.rfind("HARM=", 0) == 0) {  // test: this PC's player takes damage (1 = full health)
+          g_test_harm = static_cast<float>(std::atof(word.c_str() + 5));
           continue;
         }
         if (word == "KILLOTHER") {  // test: the other PC's player dies here (as a kill would)
@@ -5461,6 +5593,13 @@ void ge_script_read_new_lines() {
         else if (word == "SDOWN") press.ly = -32767;
         else if (word == "SLEFT") press.lx = -32767;
         else if (word == "SRIGHT") press.lx = 32767;
+        else if (word.rfind("L=", 0) == 0) {  // test: move stick "L=x,y,polls" (s16 values)
+          int x = 0, y = 0, n = 6;
+          if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
+          press.lx = static_cast<int16_t>(std::clamp(x, -32767, 32767));
+          press.ly = static_cast<int16_t>(std::clamp(y, -32767, 32767));
+          press.hold = std::clamp(n, 1, 6000);
+        }
         else if (word.rfind("R=", 0) == 0) {  // test: look stick "R=x,y,polls" (s16 values)
           int x = 0, y = 0, n = 6;
           if (std::sscanf(word.c_str() + 2, "%d,%d,%d", &x, &y, &n) < 2) continue;
@@ -6556,6 +6695,8 @@ std::string TakeWheelNotch() {
 // left stick / triggers when their keys are held (pad input is preserved).
 void ge_mouse_camera(uint8_t* base);  // defined above
 void ge_apply_ce_data_patches(uint8_t* base);  // ge_ce_patches.cpp
+void ge_fix_level_doorways(uint8_t* base);     // ge_level_doorways.cpp
+void ge_multiplayer_level_titles(uint8_t* base);  // ge_native_menu.cpp
 namespace ge { void ApplyPortraitTable(uint8_t* base); }  // ge_portraits.cpp
 
 // Pause menu > Keyboard Controls page: up / down choose a bind, A (E, Enter, a
@@ -6836,41 +6977,33 @@ int see_through_patch_range(uint8_t* base, bool classic, uint8_t* from, uint8_t*
   }
   if (!any) return 0;
   int changed = 0;
-  uint8_t* lo = base + 0xA0000000ull;
-  uint8_t* hi = base + 0xC0000000ull;
-  for (uint8_t* p = from; p < to;) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, hi);
-    const DWORD prot = mbi.Protect & 0xFF;
-    // Read-only pages here are the GPU caches' write watches: a store into them is
-    // caught and invalidates the cached copy, exactly as for the game's own stores.
-    const bool readable = mbi.State == MEM_COMMIT &&
-                          (prot == PAGE_READWRITE || prot == PAGE_READONLY || prot == PAGE_EXECUTE_READWRITE ||
-                           prot == PAGE_EXECUTE_READ || prot == PAGE_WRITECOPY);
-    if (readable) {
-      uint8_t* first = lo + ((p - lo + 15) & ~uintptr_t(15));
-      uint8_t* stop = std::min(end, to);
-      for (uint8_t* q = first; q < stop && q + 4 <= end; q += 16) {
-        if (!lead[*q]) continue;
-        uint32_t w;
-        std::memcpy(&w, q, 4);
-        for (size_t i = 0; i < blocks.size(); ++i) {
-          const auto& b = blocks[i];
-          if (b.empty() || w != firsts[i] || q + b.size() > end || std::memcmp(q, b.data(), b.size()) != 0)
-            continue;
-          const uint32_t at = static_cast<uint32_t>(q - base);
-          const bool known = std::any_of(g_see_through_found.begin(), g_see_through_found.end(),
-                                         [&](const auto& f) { return f.first == at; });
-          if (!known) g_see_through_found.emplace_back(at, i);
-          see_through_colour(base, {at, i}, classic);
-          ++changed;
-          break;
-        }
+  uint8_t* const lo = base + 0xA0000000ull;
+  uint8_t* const hi = base + 0xC0000000ull;
+  size_t longest = 0;
+  for (const auto& b : blocks) longest = std::max(longest, b.size());
+  // Read-only pages here are the GPU caches' write watches: a store into them is
+  // caught and invalidates the cached copy, exactly as for the game's own stores.
+  ge_for_each_readable(from, to + std::min(longest, size_t(hi - to)), [&](uint8_t* p, uint8_t* const end) {
+    uint8_t* const first = lo + ((p - lo + 15) & ~uintptr_t(15));
+    uint8_t* const stop = std::min(end, to);
+    for (uint8_t* q = first; q < stop && q + 4 <= end; q += 16) {
+      if (!lead[*q]) continue;
+      uint32_t w;
+      std::memcpy(&w, q, 4);
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        if (b.empty() || w != firsts[i] || q + b.size() > end || std::memcmp(q, b.data(), b.size()) != 0)
+          continue;
+        const uint32_t at = static_cast<uint32_t>(q - base);
+        const bool known = std::any_of(g_see_through_found.begin(), g_see_through_found.end(),
+                                       [&](const auto& f) { return f.first == at; });
+        if (!known) g_see_through_found.emplace_back(at, i);
+        see_through_colour(base, {at, i}, classic);
+        ++changed;
+        break;
       }
     }
-    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-  }
+  });
   return changed;
 }
 }  // namespace
@@ -6935,8 +7068,8 @@ void ge_see_through_doors_tick(uint8_t* base) {
 // its alpha from the texture's blue channel. These foliage textures have almost
 // no blue, so the rings came out ~3% opaque and the olive clear colour showed
 // through as a flat wall (both renderers, both graphics modes; the N64 shows the
-// foliage). Draw those rings with the ground's opaque material 0x4703 and depth
-// write on. Only the credits background's own list is changed: its 0x4702 op is
+// foliage). Draw those rings with the ground's opaque material 0x4703, which
+// also writes depth. Only the credits background's own list is changed: its 0x4702 op is
 // found as the one 0x1BC bytes after the list's first op (state 0x148 = 0),
 // as in both endofgamejungle files. The list is read each frame, so the edit
 // applies at once. Searched in 16 MB slices after the stage loads.
@@ -6947,25 +7080,16 @@ int credits_backdrop_patch_range(uint8_t* base, uint8_t* from, uint8_t* to) {
   static const uint8_t kFirst[8] = {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x48};
   uint8_t* const lo = base + 0x40000000ull;
   int changed = 0;
-  for (uint8_t* p = from; p < to;) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(p, &mbi, sizeof(mbi))) break;
-    uint8_t* end = std::min(static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize, to);
-    const DWORD prot = mbi.Protect & 0xFF;
-    const bool writable = mbi.State == MEM_COMMIT && (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
-    if (writable) {
-      uint8_t* q = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 3) & ~uintptr_t(3));
-      for (; q + 48 <= end; q += 4) {
-        if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
-        if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
-        const uint32_t at = static_cast<uint32_t>(q - base);
-        ST32(base, at + 4u, 0x4703u);   // opaque background material
-        ST32(base, at + 16u, 1u);       // depth write on
-        ++changed;
-      }
+  ge_for_each_readable(from, to, [&](uint8_t* p, uint8_t* const end) {
+    uint8_t* q = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 3) & ~uintptr_t(3));
+    for (; q + 48 <= end; q += 4) {
+      if (q[2] != 0x1A || q[1] != 0x08 || std::memcmp(q, kXlu, 16) != 0) continue;
+      if (q - 0x1BC < lo || std::memcmp(q - 0x1BC, kFirst, 8) != 0) continue;
+      const uint32_t at = static_cast<uint32_t>(q - base);
+      ST32(base, at + 4u, 0x4703u);  // opaque background material
+      ++changed;
     }
-    p = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-  }
+  }, /*writable_only=*/true);
   return changed;
 }
 }  // namespace
@@ -7198,6 +7322,8 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   if (!ce_patched) {
     ce_patched = true;
     ge_apply_ce_data_patches(base);
+    ge_fix_level_doorways(base);
+    ge_multiplayer_level_titles(base);
     ge::ApplyPortraitTable(base);  // ge_portraits.cpp: picture numbers in that list
     ge_frigate_mp_doors(base);
     ge_credits_jungle_plants(base);
@@ -7398,6 +7524,28 @@ void ge_prop_hit_sound(PPCRegister& r5, PPCRegister& r4) {
   if (const uint8_t t = kN64PropHitType[model]) r5.s64 = t;
 }
 
+// Mods > Ammo Pickups. The game multiplies the ammo in a picked-up weapon
+// (sub_820DBFD0), magazine (sub_820DBEE8) or ammo box (0x820E19AC)
+// by one number set from the difficulty (0x82424BE4: Agent 2, Secret Agent 1.5,
+// 00 Agent 1), in one-player games only. Hooked where each has loaded it: f0 =
+// that number, f13 = the ammo it is about to multiply. Co-op missions pass the
+// game's one-player test (ge_coop.cpp, kRuleSites), so the players are counted
+// here. The game drops the fraction; a pickup never comes to nothing.
+REXCVAR_DEFINE_STRING(ge_mod_ammo_pickups, "1", "Mods",
+                      "Single player: multiplies the ammo in every pickup (0.5, 1, 2 or 3)")
+    .allowed({"0.5", "1", "2", "3"});
+void ge_mod_ammo_pickup(PPCRegister& f0, PPCRegister& f13) {
+  const std::string choice = REXCVAR_GET(ge_mod_ammo_pickups);
+  const double times = choice == "0.5" ? 0.5 : choice == "2" ? 2.0 : choice == "3" ? 3.0 : 1.0;
+  if (times == 1.0 || f13.f64 < 1.0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  int players = 0;
+  for (uint32_t i = 0; i < 4; ++i) players += LD32(base, 0x82F1FA98u + i * 4u) != 0;
+  if (players != 1 || LD32(base, 0x8307C894u) != 0) return;  // split screen; a network match or co-op
+  f0.f64 *= times;
+  if (f0.f64 * f13.f64 < 1.0) f0.f64 = 1.001 / f13.f64;
+}
+
 // remove_beta_string_at_logo @0x820ED678: `ori r3,r3,0x9D97` -> `...0x9CE3`
 // (point the GoldenEye-logo string id at the empty string). Replace low half.
 void ge_ce_beta_str(PPCRegister& r3) {
@@ -7471,11 +7619,43 @@ void ge_lan_default_layout(PPCRegister& r11) {
 // tint and death fade per player) is marked the same way (0x82189328 /
 // 0x8218937C). Clears and game logic are untouched.
 namespace ge { bool g_hidden_view = false; }
+// A hidden view's turn still runs the game's draw code, which leaves its
+// shader constants in the guest device. Level geometry sets none of its own
+// shine constants (ps c13/c14 keep the last model's material), so this PC's
+// next picture lit its walls with whatever the other player's view drew last,
+// which changes as that player moves. The device's shader constants and bools
+// (+1920 to +10132) are put back as they were when a hidden turn ends.
+REXCVAR_DEFINE_BOOL(ge_lan_keep_hidden_consts, true, "Debug",
+                    "Network matches: a hidden view's shader constants are put back when its turn ends");
+namespace {
+constexpr uint32_t kGuestDevicePtr = 0x8309342Cu;
+constexpr uint32_t kDevConstBegin = 1920, kDevConstEnd = 10132;
+uint8_t g_hidden_consts[kDevConstEnd - kDevConstBegin];
+uint32_t g_hidden_consts_dev = 0;
+}  // namespace
+// Online co-op spectating in first person shows a teammate's view instead of
+// this PC's own (ge_coop_spectate.cpp).
+namespace ge::coop {
+extern bool g_net;  // ge_coop.cpp
+bool SpectateHideView(uint8_t* base, uint32_t player, bool hidden);
+void SpectateTurnEnd(uint8_t* base);
+int SpectateShownPlayer(uint8_t* base);
+}  // namespace ge::coop
 void ge_view_turn_begin() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   const uint32_t player = LD32(base, 0x82F1FAACu);  // current player
   ge::g_hidden_view = base[GE_NET_FLAG] != 0 && player != 0 &&
                       static_cast<int32_t>(LD32(base, player + 8528u)) == -1;
+  if (base[GE_NET_FLAG] != 0 && player != 0)
+    ge::g_hidden_view = ge::coop::SpectateHideView(base, player, ge::g_hidden_view);
+  g_hidden_consts_dev = 0;
+  if (ge::g_hidden_view && REXCVAR_GET(ge_lan_keep_hidden_consts)) {
+    const uint32_t dev = LD32(base, kGuestDevicePtr);
+    if (dev != 0) {
+      std::memcpy(g_hidden_consts, base + dev + kDevConstBegin, sizeof(g_hidden_consts));
+      g_hidden_consts_dev = dev;
+    }
+  }
   if (g_test_die && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
       LD32(base, player + 480u) == 0) {  // test only: health 0, then the game's death routine
     g_test_die = false;
@@ -7496,6 +7676,20 @@ void ge_view_turn_begin() {
     sub_820BF428(*ctx, base);
     *ctx = saved;
   }
+  if (g_test_harm > 0.f && player != 0 && static_cast<int32_t>(LD32(base, player + 8528u)) == 0 &&
+      LD32(base, player + 480u) == 0) {  // test only: the game's damage call, as for a fall (nobody's)
+    const float amount = g_test_harm;
+    g_test_harm = 0.f;
+    const PPCContext saved = *ctx;
+    ctx->f1.f64 = amount;
+    ctx->f2.f64 = 0.0;
+    ctx->f3.f64 = 0.0;
+    // Nobody's in co-op; a normal match knows only a player's (its own here).
+    ctx->r6.s64 = ge::coop::g_net ? -1 : static_cast<int32_t>(LD32(base, 0x82F1FC70u));
+    ctx->r7.s64 = 0;
+    sub_820BED38(*ctx, base);
+    *ctx = saved;
+  }
   if (g_test_kill_other && ge::g_hidden_view && LD32(base, player + 480u) == 0) {
     g_test_kill_other = false;
     STF32(base, player + 484u, 0.f);
@@ -7505,7 +7699,14 @@ void ge_view_turn_begin() {
     *ctx = saved;
   }
 }
-void ge_view_turn_end() { ge::g_hidden_view = false; }
+void ge_view_turn_end() {
+  ge::g_hidden_view = false;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (g_hidden_consts_dev != 0 && LD32(base, kGuestDevicePtr) == g_hidden_consts_dev)
+    std::memcpy(base + g_hidden_consts_dev + kDevConstBegin, g_hidden_consts, sizeof(g_hidden_consts));
+  g_hidden_consts_dev = 0;
+  if (base[GE_NET_FLAG] != 0) ge::coop::SpectateTurnEnd(base);
+}
 
 // After the scene loop (0x8209EE08: sub_82099CD0 / sub_821974B8) and after the
 // overlay loop (0x82189388) the game runs a full-screen effects pass (screen
@@ -7519,6 +7720,15 @@ void ge_lan_effects_player() {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   if (base[GE_NET_FLAG] == 0) return;
   const uint32_t current = LD32(base, 0x82F1FAACu);
+  if (const int shown = ge::coop::SpectateShownPlayer(base); shown >= 0) {  // a teammate's view is shown
+    const uint32_t p = LD32(base, 0x82F1FA98u + static_cast<uint32_t>(shown) * 4);
+    if (p != 0 && p != current) {
+      ST32(base, 0x82F1FAACu, p);
+      ST32(base, 0x82F1FC70u, static_cast<uint32_t>(shown));
+      ST32(base, 0x82F1FC74u, 0x82F1FAB0u + static_cast<uint32_t>(shown) * 112);
+    }
+    return;
+  }
   if (current == 0 || static_cast<int32_t>(LD32(base, current + 8528u)) != -1) return;
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t p = LD32(base, 0x82F1FA98u + i * 4);
