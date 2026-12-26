@@ -1531,6 +1531,8 @@ bool ge_other_update(PPCRegister& r25) {
 //     dropped): Speakers (audio_speakers: Surround / Stereo / Mono), Bass in
 //     Stereo (audio_stereo_bass) and Mute When Unfocused (audio_mute_unfocused),
 //     all in the SDK's SDL audio driver and all live.
+//   - Audio Settings: the game's own volume bars and, on Linux, an output
+//     selector below them.
 //   - Other Settings: the volume bars are not drawn (ge_other_draw) and the rows
 //     below them move up into their place, at the game's own row spacing:
 //     Show Crosshair (ge_center_dot, a white dot at the centre of the screen
@@ -1581,6 +1583,16 @@ int OtherHoverRow(uint8_t* base) {
   }
   return -1;
 }
+
+#if defined(__linux__)
+float AudioOutputRowY(uint8_t* base) {
+  return LDF32(base, kOtherPos + 16) + 4.0f * LDF32(base, kOtherPos + 12);
+}
+bool AudioOutputHovered(uint8_t* base) {
+  return LD32(base, kPrevTab) == 0 &&
+         InRowBand(LDF32(base, kCursorY), AudioOutputRowY(base), LDF32(base, kOtherPos + 12));
+}
+#endif
 
 // The game's value for its row 2..6 (the getters its own draw calls).
 uint32_t OtherRowValue(PPCContext& ctx, uint8_t* base, int row) {
@@ -1653,6 +1665,9 @@ void DrawAudioRows(PPCContext& ctx, uint8_t* base, uint32_t sp) {
 // there instead.
 void ge_other_rows_draw() {
   if (g_page != Page::None) return;
+#if !defined(__linux__)
+  if (g_other_mode == OtherMode::Audio) return;
+#endif
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
   if (!EnsureGuestBlocks(base)) return;
   const PPCContext saved = *ctx;
@@ -1669,6 +1684,26 @@ void ge_other_rows_draw() {
     const uint32_t sp = frame.sp;
     const float label_x = LDF32(base, kOtherPos);
     const float value_x = LDF32(base, kOtherPos + 4);
+#if defined(__linux__)
+    if (g_other_mode == OtherMode::Audio) {
+      SetCustomText(base, kTxtFirstDynamic + 127, "Output:");
+      SetCustomText(base, kTxtFirstDynamic + 128,
+                    GetB("audio_pulse_crossover") ? "Stereo (Requires Restart)" :
+                    GetB("audio_force_stereo") ? "Stereo (Direct)" : "System Default");
+      const float y = AudioOutputRowY(base);
+      const uint32_t label = LookupText(*ctx, base, kTxtFirstDynamic + 127);
+      if (AudioOutputHovered(base)) {
+        int w = 0, h = 0;
+        MeasureText(*ctx, base, sp, label, w, h);
+        const float pad = LDF32(base, kHighlightPad);
+        DrawBox(*ctx, base, 50, label_x - pad, y - pad, label_x - pad + w + 4, y - pad + h + 4);
+      }
+      DrawText(*ctx, base, sp, label, label_x, y, 255);
+      DrawText(*ctx, base, sp, LookupText(*ctx, base, kTxtFirstDynamic + 128), value_x, y, 255);
+      *ctx = saved;
+      return;
+    }
+#endif
     SetCustomText(base, kTxtFirstDynamic + 122, "Show Crosshair:");
     SetCustomText(base, kTxtFirstDynamic + 123, "Run Setup Again");
     SetCustomText(base, kTxtFirstDynamic + 124, "Camera Bob:");
@@ -1715,6 +1750,8 @@ void ge_other_rows_draw() {
 // has no bars, so the hovered row is ours (or none); on Audio Settings the
 // game's rows 2-7 are never hovered, and our audio rows below the bars are
 // hovered as rows 2-4. On the PREVIOUS tab the game keeps
+// has no bars, so the hovered row is ours (or none); Audio Settings keeps the
+// bars and the Linux output selector. On the PREVIOUS tab the game keeps
 // the last row it hovered (lit up); both pages hover nothing there instead.
 // (While select is held the game works out neither, so a bar being dragged
 // keeps its row.)
@@ -1729,6 +1766,13 @@ void ge_other_hover() {
     } else if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) {
       ST32(base, kOtherHover, 0xFFFFFFFFu);
     }
+#if defined(__linux__)
+    if (AudioOutputHovered(base)) {
+      ST32(base, kOtherHover, 2);
+      return;
+    }
+#endif
+    if ((hover != 0 && hover != 1) || LD32(base, kPrevTab) != 0) ST32(base, kOtherHover, 0xFFFFFFFFu);
     return;
   }
   const int ours = OtherHoverRow(base);
@@ -1758,6 +1802,26 @@ void ge_other_row_select(PPCRegister& r11) {
       *ctx = saved;
     }
     r11.u64 = 0xFFFFFFFFu;  // nothing for the game to do
+#if defined(__linux__)
+    if (r11.s32 == 2) {
+      if (rex::cvar::SetFlagByName("audio_pulse_crossover",
+                                   GetB("audio_pulse_crossover") ? "false" : "true")) {
+        ge::PersistSettings();
+        PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+        const PPCContext saved = *ctx;
+        {
+          GuestFrame frame(*ctx);
+          PlaySelectSound(*ctx, base);
+        }
+        *ctx = saved;
+      } else {
+        REXLOG_ERROR("Could not change audio output mode");
+      }
+      r11.u64 = 0xFFFFFFFFu;
+      return;
+    }
+#endif
+    if (r11.s32 != 0 && r11.s32 != 1) r11.u64 = 0xFFFFFFFFu;  // only the volume bars
     return;
   }
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
