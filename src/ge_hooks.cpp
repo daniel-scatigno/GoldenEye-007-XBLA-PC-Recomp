@@ -2065,10 +2065,10 @@ void ge_hook_830E0670(PPCRegister& r3, PPCRegister& r11, PPCRegister& r28) {
 // branch cross-function -> REX_FATAL when the loop ran, e.g. at the main menu.)
 bool ge_hook_830E0630(PPCRegister& r30) {
   r30.u32 = r30.u32 + 1;
-  // Rows 3 (Leaderboards) and 6 (Unlock Full Game) were already hidden; row 4
-  // (Achievements, a XAM stub on PC) is hidden too. PC settings live under
-  // Help & Options instead.
-  while (r30.s32 == 3 || r30.s32 == 4 || r30.s32 == 6) r30.u32 = r30.u32 + 1;
+  // Row 6 (Unlock Full Game) was already hidden; row 4 (Achievements, a XAM stub
+  // on PC) is hidden too. PC settings live under Help & Options instead. Row 3
+  // was Leaderboards, also hidden: it is Mods now (ge_main_menu_rows).
+  while (r30.s32 == 4 || r30.s32 == 6) r30.u32 = r30.u32 + 1;
   // 0x820F7750: cmpwi r30,8 ; 0x820F7754: blt loc_820F768C (loop) else exit.
   return r30.s32 < 8;
 }
@@ -2114,11 +2114,12 @@ bool ge_debug_gate(PPCRegister& r30, PPCRegister& r31) {
 // F2  sub_820F7968: r26 0..8 loop. sub_820F7968 = prologue only (codegen sets
 // constants + r26=0). ge_f2_driver fires after the last prologue instruction
 // (0x820F79EC, after, return) and drives the loop:
-//   do { body; r26++; if(r26==3||r26==6) r26++; } while (r26 < 8); epilogue
+//   do { body; r26++; if(r26==4||r26==6) r26++; } while (r26 < 8); epilogue
 // ge_body_820F79F0 = 0x820F79F0..0x820F7CFC (one iteration). Its skip branch
 // (0x820F7A2C: clrlwi r11,r3,24; cmplwi r11,0; beq loc_820F7D00) becomes a
 // return from the body via ge_f2_skip (return_on_true).
 void ge_main_menu_version();  // ge_native_menu.cpp
+void ge_main_menu_rows(uint8_t* base);  // ge_native_menu.cpp
 void ge_backdrop_tick(bool front_end);  // ge_native_menu.cpp
 void ge_controller_tick();              // ge_native_menu.cpp
 bool ge_f2_skip(PPCRegister& r3) {
@@ -2126,10 +2127,11 @@ bool ge_f2_skip(PPCRegister& r3) {
 }
 void ge_f2_driver(PPCRegister& r26) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  ge_main_menu_rows(base);
   for (;;) {
     ge_body_820F79F0(*ctx, base);                 // 0x820F79F0 one iteration
     r26.u32 = r26.u32 + 1;                         // 0x830E06B0 increment
-    while (r26.s32 == 3 || r26.s32 == 4 || r26.s32 == 6) r26.u32 = r26.u32 + 1;
+    while (r26.s32 == 4 || r26.s32 == 6) r26.u32 = r26.u32 + 1;
     if (r26.s32 >= 8) break;                       // 0x820F7D08 blt not taken
   }
   if (LD32(base, 0x8272B35Cu) == 7u) ge_main_menu_version();  // version, bottom left
@@ -7520,6 +7522,28 @@ void ge_prop_hit_sound(PPCRegister& r5, PPCRegister& r4) {
   const int model = (int16_t)((base[obj + 4] << 8) | base[obj + 5]);
   if (model < 0 || model >= (int)sizeof(kN64PropHitType)) return;
   if (const uint8_t t = kN64PropHitType[model]) r5.s64 = t;
+}
+
+// Mods > Ammo Pickups. The game multiplies the ammo in a picked-up weapon
+// (sub_820DBFD0), magazine (sub_820DBEE8) or ammo box (0x820E19AC)
+// by one number set from the difficulty (0x82424BE4: Agent 2, Secret Agent 1.5,
+// 00 Agent 1), in one-player games only. Hooked where each has loaded it: f0 =
+// that number, f13 = the ammo it is about to multiply. Co-op missions pass the
+// game's one-player test (ge_coop.cpp, kRuleSites), so the players are counted
+// here. The game drops the fraction; a pickup never comes to nothing.
+REXCVAR_DEFINE_STRING(ge_mod_ammo_pickups, "1", "Mods",
+                      "Single player: multiplies the ammo in every pickup (0.5, 1, 2 or 3)")
+    .allowed({"0.5", "1", "2", "3"});
+void ge_mod_ammo_pickup(PPCRegister& f0, PPCRegister& f13) {
+  const std::string choice = REXCVAR_GET(ge_mod_ammo_pickups);
+  const double times = choice == "0.5" ? 0.5 : choice == "2" ? 2.0 : choice == "3" ? 3.0 : 1.0;
+  if (times == 1.0 || f13.f64 < 1.0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  int players = 0;
+  for (uint32_t i = 0; i < 4; ++i) players += LD32(base, 0x82F1FA98u + i * 4u) != 0;
+  if (players != 1 || LD32(base, 0x8307C894u) != 0) return;  // split screen; a network match or co-op
+  f0.f64 *= times;
+  if (f0.f64 * f13.f64 < 1.0) f0.f64 = 1.001 / f13.f64;
 }
 
 // remove_beta_string_at_logo @0x820ED678: `ori r3,r3,0x9D97` -> `...0x9CE3`

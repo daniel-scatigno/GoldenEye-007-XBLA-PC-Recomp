@@ -355,6 +355,35 @@ name = "ge_other_update"
 registers = ["r25"]
 after_instruction = false
 jump_address_on_true = 0x820F2290
+# Main menu row 3 (was Leaderboards, hidden) opens the Mods page: r11 = the menu.
+[[midasm_hook]]
+address = 0x820F77D4
+name = "ge_open_mods"
+registers = ["r11"]
+after_instruction = false
+# ...and is drawn in full, not greyed out: r3 = row r26 is available.
+[[midasm_hook]]
+address = 0x820F7A64
+name = "ge_mods_row_lit"
+registers = ["r3", "r26"]
+after_instruction = false
+# Mods > Ammo Pickups: f0 = the difficulty's ammo multiplier, just loaded, f13 =
+# the ammo it multiplies. A loose magazine, a weapon, and an ammo box.
+[[midasm_hook]]
+address = 0x820DBFA4
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820DC0C0
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x820E19F8
+name = "ge_mod_ammo_pickup"
+registers = ["f0", "f13"]
+after_instruction = true
 # Main menu ACHIEVEMENTS (relabelled PC SETTINGS) opens the PC menu.
 [[midasm_hook]]
 address = 0x8235D798

@@ -14,6 +14,9 @@
 // page: Audio Settings shows only its two volume bars, Other Settings only the
 // rows below them (see "Other Settings" further down).
 //
+// The main menu's Mods row (a hidden row of the game's, ge_main_menu_rows)
+// opens the same page with Page::Mods.
+//
 // New text uses ids 0xF000 and up, answered by a hook on the game's string
 // lookup (sub_82136AD8) from UTF-16 strings kept in guest memory.
 
@@ -171,6 +174,8 @@ enum : uint32_t {
   kTxtGamepadLook,
   kTxtAudio,
   kTxtLevelTitles,  // three: Dam, Frigate, Depot
+  kTxtMods = kTxtLevelTitles + 3,
+  kTxtModsHint,
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -181,9 +186,9 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad };
+enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Mods };
 Page g_page = Page::None;
-bool g_leave_page = false;  // a Done row asked to go back to Help & Options
+bool g_leave_page = false;  // a Done row asked to go back to the menu before
 
 enum class RowKind { Toggle, Choice, Slider, Action, Text, Key, Label };
 
@@ -722,6 +727,11 @@ std::vector<Row> BuildPage(Page page) {
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     }
+    case Page::Mods:
+      AddChoice(rows, "Ammo Pickups:", "ge_mod_ammo_pickups",
+                {{"0.5x", "0.5"}, {"1x", "1"}, {"2x", "2"}, {"3x", "3"}});
+      AddAction(rows, "Done", [] { g_leave_page = true; });
+      break;
     case Page::Bindings1:
       BindingRows(rows, {{"Move Forward:", "ge_key_mv_up"},
                          {"Move Back:", "ge_key_mv_down"},
@@ -1264,7 +1274,7 @@ void Activate(Row& r) {
   }
 }
 
-// Returns true when the page asks to go back to Help & Options.
+// Returns true when the page asks to go back (to Help & Options; Mods: the main menu).
 bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   UpdateCapture();
   std::vector<Row> rows = BuildPage(g_page);
@@ -2010,6 +2020,30 @@ bool LanRefreshHover(uint8_t* base, float y, int w) {
          cy >= y - 6.0f && cy < y + 18.0f;
 }
 }  // namespace
+
+// Main menu: row 3, the game's hidden Leaderboards, is Mods. The rows' text ids
+// are at 0x8272C710 and the ids of the hints shown for them at 0x8272C734.
+// Called before the rows are drawn (ge_f2_driver).
+void ge_main_menu_rows(uint8_t* base) {
+  if (!EnsureGuestBlocks(base)) return;
+  SetCustomText(base, kTxtMods, "MODS (Single player)");
+  SetCustomText(base, kTxtModsHint, "Change single\nplayer missions");
+  ST32(base, 0x8272C710u + 3 * 4, kTxtMods);
+  ST32(base, 0x8272C734u + 3 * 4, kTxtModsHint);
+}
+// The game greys Leaderboards out in the trial version (sub_820EE2D0); Mods is
+// always available.
+void ge_mods_row_lit(PPCRegister& r3, PPCRegister& r26) {
+  if (r26.s32 == 3) r3.u64 = 1;
+}
+// Main menu, row 3 selected (0x820F77D4): r11 = the menu to open. Menus are a
+// stack, so going back from the page returns to the main menu.
+void ge_open_mods(PPCRegister& r11) {
+  g_page = Page::Mods;
+  g_hover = -1;
+  g_slider_row = -1;
+  r11.u64 = 35;  // Other Settings, whose page ours take over
+}
 
 // Main menu: the release version in the bottom left corner, from version.txt
 // in Game\resources (written by Make-Release). Dev builds have none and

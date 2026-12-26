@@ -91,7 +91,7 @@ Windows may warn you the first time because the program isn't signed. Choose **M
 
 ## Controls
 
-Xbox controllers use the original console controls. You can change keys and other PC settings in **Help & Options** on the main menu.
+Xbox controllers use the original console controls. You can change keys and other PC settings in **Help & Options** on the main menu. **Mods** on the main menu has single-player extras, such as how much ammo you pick up.
 
 <details>
 <summary><b>Default keyboard and mouse controls</b></summary>
