@@ -7524,6 +7524,13 @@ void ge_prop_hit_sound(PPCRegister& r5, PPCRegister& r4) {
   if (const uint8_t t = kN64PropHitType[model]) r5.s64 = t;
 }
 
+// The Mods menu is for single player: not split screen, a network match or co-op.
+static bool ge_mod_solo(uint8_t* base) {
+  int players = 0;
+  for (uint32_t i = 0; i < 4; ++i) players += LD32(base, 0x82F1FA98u + i * 4u) != 0;
+  return players == 1 && LD32(base, 0x8307C894u) == 0;
+}
+
 // Mods > Ammo Pickups. The game multiplies the ammo in a picked-up weapon
 // (sub_820DBFD0), magazine (sub_820DBEE8) or ammo box (0x820E19AC)
 // by one number set from the difficulty (0x82424BE4: Agent 2, Secret Agent 1.5,
@@ -7539,12 +7546,80 @@ void ge_mod_ammo_pickup(PPCRegister& f0, PPCRegister& f13) {
   const double times = choice == "0.5" ? 0.5 : choice == "2" ? 2.0 : choice == "3" ? 3.0 : 1.0;
   if (times == 1.0 || f13.f64 < 1.0) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
-  int players = 0;
-  for (uint32_t i = 0; i < 4; ++i) players += LD32(base, 0x82F1FA98u + i * 4u) != 0;
-  if (players != 1 || LD32(base, 0x8307C894u) != 0) return;  // split screen; a network match or co-op
+  if (!ge_mod_solo(base)) return;
   f0.f64 *= times;
   if (f0.f64 * f13.f64 < 1.0) f0.f64 = 1.001 / f13.f64;
 }
+
+// Mods > Spawn Multiplier. The soldiers a mission sends in during play (alarms,
+// triggers, guards calling for help) come from three AI script commands, which
+// run again here for each extra one: same place, script and rules (the game
+// looks for a free spot around the place, out of Bond's sight unless the script
+// says otherwise). Guards standing in the level from its start are not changed.
+// An extra guard takes the same number as the first where the script gives it
+// one; a script that waits for "guard N" to be gone then waits for all of them.
+REXCVAR_DEFINE_STRING(ge_mod_spawns, "1", "Mods",
+                      "Single player: how many soldiers come for each one a mission sends in (1, 2 or 3)")
+    .allowed({"1", "2", "3"});
+namespace {
+int g_spawn_repeats = 0;       // extra guards still to make for the command being run
+bool g_spawn_repeating = false;
+bool g_spawn_full = false;     // the last extra found no room
+uint32_t g_spawn_room = 0;     // guard slots added to this stage
+
+int spawn_times() {
+  const std::string choice = REXCVAR_GET(ge_mod_spawns);
+  return choice == "2" ? 2 : choice == "3" ? 3 : 1;
+}
+
+// Soldiers only: not Bond, the story's characters, scientists or civilians, and
+// not the guards of two scenes, Statue's arrest and Surface 2's capture.
+bool spawn_is_soldier(uint8_t* base, uint32_t cmd, uint32_t self) {
+  int body = base[cmd + 1];
+  uint32_t list = 0;
+  if (base[cmd] == 0xC1u) {  // a clone, of the guard whose script this is
+    if (base[cmd + 1] != 0xFDu || self == 0) return false;
+    body = base[self + 0xFu];
+  } else {
+    if (base[cmd + 2] != 0xFFu) return false;  // a chosen face: somebody in particular
+    const uint32_t at = base[cmd] == 0xBDu ? cmd + 5 : cmd + 4;
+    list = (uint32_t(base[at]) << 8) | base[at + 1];
+  }
+  const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
+  if (stage == 22 && list >= 0x41Au && list <= 0x41Du) return false;
+  if (stage == 43 && list >= 0x426u && list <= 0x428u) return false;
+  return body <= 4 || (body >= 17 && body <= 21) || (body >= 37 && body <= 40);
+}
+}  // namespace
+
+// The command at r31 made a guard. True: run it again.
+bool ge_mod_spawn_again(PPCRegister& r31, PPCRegister& r22) {
+  if (!g_spawn_repeating) {
+    PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+    const int times = spawn_times();
+    if (times == 1 || !ge_mod_solo(base) || !spawn_is_soldier(base, r31.u32, r22.u32)) return false;
+    g_spawn_repeats = times - 1;
+  }
+  g_spawn_repeating = !g_spawn_full && g_spawn_repeats-- > 0;
+  g_spawn_full = false;
+  return g_spawn_repeating;
+}
+// The command made none. True: it was an extra one, so the command worked.
+bool ge_mod_spawn_no_room() {
+  g_spawn_full = g_spawn_repeating;
+  return g_spawn_repeating;
+}
+// A stage loads: room for as many times the guards made in play. Set here once,
+// so that the sizes agree whatever the setting is later.
+void ge_mod_spawn_slots(PPCRegister& r11) {
+  g_spawn_repeating = g_spawn_full = false;
+  g_spawn_room = 10u * uint32_t(spawn_times() - 1);
+  r11.u64 += g_spawn_room;
+}
+void ge_mod_spawn_models(PPCRegister& r11) { r11.u64 += g_spawn_room; }
+void ge_mod_spawn_models_less(PPCRegister& r9) { r9.s64 -= g_spawn_room; }
+void ge_mod_spawn_items(PPCRegister& r11) { r11.u64 += 3u * g_spawn_room; }  // two guns and a hat
+void ge_mod_spawn_items_less(PPCRegister& r9) { r9.s64 -= 3 * int64_t(g_spawn_room); }
 
 // remove_beta_string_at_logo @0x820ED678: `ori r3,r3,0x9D97` -> `...0x9CE3`
 // (point the GoldenEye-logo string id at the empty string). Replace low half.

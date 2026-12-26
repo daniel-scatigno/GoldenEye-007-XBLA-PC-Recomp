@@ -85,7 +85,12 @@ SETTINGS
 Mods on the main menu changes how single player missions play:
   Ammo Pickups       0.5x, 1x (the game's own), 2x or 3x the ammo from weapons,
                      magazines and ammo boxes, on top of what the difficulty
-                     gives. Not used in multiplayer or co-op.
+                     gives.
+  Spawn Multiplier   1x (the game's own), 2x or 3x the soldiers a mission sends
+                     in as you play, such as after an alarm. The guards already
+                     standing in the level stay as they are. Takes effect from
+                     the next mission you start.
+  Neither is used in multiplayer or co-op.
 
 Help & Options on the main menu holds the PC settings:
   Keyboard & Mouse   mouse look, sensitivity, precise aim sensitivity,

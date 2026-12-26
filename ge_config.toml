@@ -384,6 +384,71 @@ address = 0x820E19F8
 name = "ge_mod_ammo_pickup"
 registers = ["f0", "f13"]
 after_instruction = true
+# Mods > Spawn Multiplier. The AI interpreter's (sub_82131968) three commands
+# that make a guard: 0xBD at a pad, 0xBE beside a guard, 0xC1 a clone. Where one
+# worked, it runs again for each extra guard; an extra that found no room ends
+# the repeats and goes on as the first did.
+[[midasm_hook]]
+address = 0x82134930
+name = "ge_mod_spawn_again"
+registers = ["r31", "r22"]
+after_instruction = false
+jump_address_on_true = 0x821348B8
+[[midasm_hook]]
+address = 0x82134948
+name = "ge_mod_spawn_no_room"
+after_instruction = false
+jump_address_on_true = 0x82134930
+[[midasm_hook]]
+address = 0x821349B4
+name = "ge_mod_spawn_again"
+registers = ["r31", "r22"]
+after_instruction = false
+jump_address_on_true = 0x82134950
+[[midasm_hook]]
+address = 0x821349CC
+name = "ge_mod_spawn_no_room"
+after_instruction = false
+jump_address_on_true = 0x821349B4
+[[midasm_hook]]
+address = 0x82134D30
+name = "ge_mod_spawn_again"
+registers = ["r31", "r22"]
+after_instruction = false
+jump_address_on_true = 0x82134BAC
+[[midasm_hook]]
+address = 0x82134D48
+name = "ge_mod_spawn_no_room"
+after_instruction = false
+jump_address_on_true = 0x82134D30
+# ...and the stage's room for guards made in play, 10: the guard slots, their
+# models, and the models of what they hold (30). The last two are taken off
+# again where the game wants the count without that room.
+[[midasm_hook]]
+address = 0x82120F88
+name = "ge_mod_spawn_slots"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821189FC
+name = "ge_mod_spawn_models"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82118714
+name = "ge_mod_spawn_models_less"
+registers = ["r9"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82118944
+name = "ge_mod_spawn_items"
+registers = ["r11"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x82118584
+name = "ge_mod_spawn_items_less"
+registers = ["r9"]
+after_instruction = true
 # Main menu ACHIEVEMENTS (relabelled PC SETTINGS) opens the PC menu.
 [[midasm_hook]]
 address = 0x8235D798
