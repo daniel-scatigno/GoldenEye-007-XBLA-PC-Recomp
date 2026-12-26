@@ -182,6 +182,7 @@ static void IntroReset();    // the co-op mission's intro, below
 static void IntroFrame(uint8_t* base);
 static void IntroKeepCameras(uint8_t* base);
 
+void ge_mod_guards_stage_loaded(PPCContext& ctx, uint8_t* base);  // ge_hooks.cpp
 // Stage start: ask for the co-op count before the players are made.
 extern "C" REX_FUNC(sub_820AE118) {
   const int want = REXCVAR_GET(ge_coop_players);
@@ -238,6 +239,7 @@ extern "C" REX_FUNC(sub_820AE118) {
   g_coop_active = (coop || net) && made > 1;
   if (coop || net)
     REXKRNL_INFO("GECOOP stage {} loaded: {} players, co-op {}", stage, made, g_coop_active ? "on" : "off");
+  ge_mod_guards_stage_loaded(ctx, base);
   g_guard_target.clear();
   if (net) {  // doors: how many the session's door table (64 at most) keeps in step
     std::set<int32_t> ids;

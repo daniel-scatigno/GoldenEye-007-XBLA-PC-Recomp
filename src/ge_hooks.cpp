@@ -59,6 +59,7 @@
 extern char** environ;
 #include "ge_update_posix.h"  // StartScript (Run Setup Again)
 #endif
+#include "ge_coop.h"  // GuestFrame
 #include <string>
 #include <set>
 #include <rex/filesystem.h>
@@ -6438,7 +6439,7 @@ void ge_corpse_slots_tick(uint8_t* base) {
   scan_scripted_chrs(base);
   const uint32_t slots = LD32(base, kChrSlots);
   const uint32_t count = LD32(base, kChrSlots + 4u);
-  if (!in_ram(slots) || count == 0 || count > 200) {
+  if (!in_ram(slots) || count == 0 || count > 1000) {
     g_fading_for_slot.clear();
     return;
   }
@@ -7567,13 +7568,19 @@ bool g_spawn_repeating = false;
 bool g_spawn_full = false;     // the last extra found no room
 uint32_t g_spawn_room = 0;     // guard slots added to this stage
 
+// Only these are ever repeated or copied: not Bond, the story's characters,
+// scientists or civilians, commandants (18) or Frigate's hostages (20).
+bool soldier_body(int body) {
+  return (body >= 0 && body <= 4) || body == 17 || body == 19 || body == 21 || (body >= 37 && body <= 40);
+}
+
 int spawn_times() {
   const std::string choice = REXCVAR_GET(ge_mod_spawns);
   return choice == "2" ? 2 : choice == "3" ? 3 : 1;
 }
 
-// Soldiers only: not Bond, the story's characters, scientists or civilians, and
-// not the guards of two scenes, Statue's arrest and Surface 2's capture.
+// Soldiers only (soldier_body), and not the guards of two scenes, Statue's
+// arrest and Surface 2's capture.
 bool spawn_is_soldier(uint8_t* base, uint32_t cmd, uint32_t self) {
   int body = base[cmd + 1];
   uint32_t list = 0;
@@ -7588,7 +7595,7 @@ bool spawn_is_soldier(uint8_t* base, uint32_t cmd, uint32_t self) {
   const uint32_t stage = LD32(base, GE_CURRENT_STAGE);
   if (stage == 22 && list >= 0x41Au && list <= 0x41Du) return false;
   if (stage == 43 && list >= 0x426u && list <= 0x428u) return false;
-  return body <= 4 || (body >= 17 && body <= 21) || (body >= 37 && body <= 40);
+  return soldier_body(body);
 }
 }  // namespace
 
@@ -7609,11 +7616,153 @@ bool ge_mod_spawn_no_room() {
   g_spawn_full = g_spawn_repeating;
   return g_spawn_repeating;
 }
-// A stage loads: room for as many times the guards made in play. Set here once,
-// so that the sizes agree whatever the setting is later.
+
+// Mods > Guard Multiplier. The guards standing in a level from its start are in
+// its setup, which the game loads as it always did. Then, before play begins,
+// each soldier is copied: same script, route, health, guns and hat, on a free
+// spot around him (the game's own search, as for guards made in play; no spot,
+// no copy). A copy has a number of its own, so a script or objective about
+// "guard N" is about the first one only, who also keeps keys and other items.
+REXCVAR_DEFINE_STRING(ge_mod_guards, "1", "Mods",
+                      "Single player: soldiers standing in a level from its start, times this (1, 2 or 3)")
+    .allowed({"1", "2", "3"});
+namespace {
+constexpr uint32_t kSetupObjects = 0x82F303ACu;  // the setup's objects, guards among them
+constexpr uint32_t kFreeProps = 0x82F30394u;     // free props, the next at +40
+constexpr int kPropsKept = 120;                  // free props left for play: shots, drops, blasts
+
+int count_free_props(uint8_t* base) {
+  int n = 0;
+  for (uint32_t p = LD32(base, kFreeProps); p != 0 && n < 5000; p = LD32(base, p + 40u)) ++n;
+  return n;
+}
+
+int guard_times() {
+  const std::string choice = REXCVAR_GET(ge_mod_guards);
+  return choice == "2" ? 2 : choice == "3" ? 3 : 1;
+}
+
+// Not a guard set on one character (preset): Frigate's six captors would shoot
+// their hostages several times over.
+bool guard_may_copy(int body, int16_t preset) { return soldier_body(body) && preset < 0; }
+
+// How many guards of the setup will be copied. A guard's record (type 9, 7
+// words): body at +8, preset at +14. The game's sub_820D0010 gives a record's
+// length in words; 0x30 ends the list.
+uint32_t setup_guards_to_copy(PPCContext& ctx, uint8_t* base) {
+  uint32_t found = 0, o = LD32(base, kSetupObjects);
+  for (int n = 0; in_ram(o) && base[o + 3] != 0x30 && n < 20000; ++n) {
+    if (base[o + 3] == 9)
+      found += guard_may_copy(int16_t(LD16(base, o + 8)), int16_t(LD16(base, o + 14)));
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = o;
+    sub_820D0010(ctx, base);
+    o += ctx.r3.u32 * 4u;
+  }
+  return found;
+}
+
+// One copy of a guard, as the scripts' clone command (0xC1, 0x82134BAC) makes
+// it. False: no free spot, or no slot.
+bool copy_guard(PPCContext& ctx, uint8_t* base, uint32_t chr) {
+  const uint32_t prop = LD32(base, chr + 0x18u);
+  uint32_t copy = 0;
+  {
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = LD32(base, chr + 0x1Cu);
+    sub_82119128(ctx, base);  // f1 = the way he faces
+    ctx.r3.u64 = base[chr + 0xFu];
+    ctx.r4.s64 = -1;  // any face
+    ctx.r5.u64 = prop + 12u;
+    ctx.r6.u64 = LD32(base, prop + 24u);
+    ctx.r8.u64 = LD32(base, chr + 0x104u);
+    ctx.r9.u64 = 0x10u;  // even where Bond could see it
+    sub_821272D0(ctx, base);
+    if (ctx.r3.u32 == 0) return false;
+    copy = LD32(base, ctx.r3.u32 + 8u);
+  }
+  // What the setup's loader sets (0x82136468): health, speed of reaction, the
+  // pad and character his script means by "preset", and may-call-a-clone.
+  ST32(base, copy + 0xECu, LD32(base, chr + 0xECu));
+  ST32(base, copy + 0xD0u, LD32(base, chr + 0xD0u));
+  ST32(base, copy + 0x114u, LD32(base, chr + 0x114u));
+  ST32(base, copy + 0x14u, LD32(base, copy + 0x14u) | (LD32(base, chr + 0x14u) & 0x12u));
+  uint32_t gun[2] = {}, made[2] = {};
+  for (int hand = 0; hand < 2; ++hand) {
+    const uint32_t held = LD32(base, chr + 0x160u + 4u * hand);
+    if (held == 0) continue;
+    gun[hand] = LD32(base, held + 8u);
+    ge::coop::GuestFrame call(ctx);
+    // Memory of its own, from the stage's: the game keeps only 30 guns for all
+    // the guards made in play, and the rest would come unarmed.
+    ctx.r3.u64 = 0x90u;
+    ctx.r4.u64 = 1;
+    sub_8209CBC8(ctx, base);
+    const uint32_t own = ctx.r3.u32;
+    if (own == 0) break;
+    ctx.r3.u64 = copy;
+    ctx.r4.s64 = int16_t(LD16(base, gun[hand] + 4u));
+    ctx.r5.s64 = int8_t(base[gun[hand] + 0x80u]);
+    ctx.r6.u64 = hand ? 0x10000000u : 0u;
+    ctx.r7.u64 = own;
+    ctx.r8.u64 = 0;  // the model: looked up
+    sub_820E2DE0(ctx, base);
+    if (ctx.r3.u32 != 0) made[hand] = LD32(base, ctx.r3.u32 + 8u);
+  }
+  if (made[0] && made[1] && LD32(base, gun[0] + 0x84u) == gun[1] && LD32(base, gun[1] + 0x84u) == gun[0]) {
+    ge::coop::GuestFrame call(ctx);  // a pair
+    ctx.r3.u64 = made[1];
+    ctx.r4.u64 = made[0];
+    sub_820DCBE8(ctx, base);
+  }
+  if (const uint32_t hat = LD32(base, chr + 0x1D8u)) {
+    ge::coop::GuestFrame call(ctx);
+    ctx.r3.u64 = copy;
+    ctx.r4.s64 = int16_t(LD16(base, LD32(base, hat + 8u) + 4u));
+    ctx.r5.u64 = 0;
+    sub_820E3EA0(ctx, base);
+  }
+  return true;
+}
+}  // namespace
+
+// The stage has loaded and nothing has moved yet (sub_820AE118, ge_coop.cpp).
+void ge_mod_guards_stage_loaded(PPCContext& ctx, uint8_t* base) {
+  const int times = guard_times();
+  if (times == 1 || !ge_mod_solo(base)) return;
+  const uint32_t slots = LD32(base, kChrSlots), count = LD32(base, kChrSlots + 4u);
+  if (!in_ram(slots) || count > 1000) return;
+  std::vector<uint32_t> guards;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t chr = slots + i * kChrSize;
+    if (LD32(base, chr + 0x1Cu) != 0 && LD32(base, chr + 0x18u) != 0 &&
+        guard_may_copy(base[chr + 0xFu], int16_t(LD16(base, chr + 0x116u))))
+      guards.push_back(chr);
+  }
+  int copies = 0, no_spot = 0;
+  // Everybody's second before anybody's third, should the props run short.
+  for (int n = 1; n < times; ++n)
+    for (const uint32_t chr : guards) {
+      if (count_free_props(base) < kPropsKept) break;
+      if (copy_guard(ctx, base, chr))
+        ++copies;
+      else
+        ++no_spot;
+    }
+  REXKRNL_INFO("GEMODS stage {}: {} soldiers x{}, {} copies made, {} without room, {} props left",
+               LD32(base, GE_CURRENT_STAGE), guards.size(), times, copies, no_spot, count_free_props(base));
+}
+
+// A stage loads: room for as many times the guards made in play, and for the
+// copies of those it starts with. Set here once, so that the sizes agree
+// whatever the settings are later.
 void ge_mod_spawn_slots(PPCRegister& r11) {
   g_spawn_repeating = g_spawn_full = false;
   g_spawn_room = 10u * uint32_t(spawn_times() - 1);
+  if (const int times = guard_times(); times > 1) {
+    PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+    g_spawn_room += uint32_t(times - 1) * setup_guards_to_copy(*ctx, base);
+  }
   r11.u64 += g_spawn_room;
 }
 void ge_mod_spawn_models(PPCRegister& r11) { r11.u64 += g_spawn_room; }

@@ -730,6 +730,7 @@ std::vector<Row> BuildPage(Page page) {
     case Page::Mods:
       AddChoice(rows, "Ammo Pickups:", "ge_mod_ammo_pickups",
                 {{"0.5x", "0.5"}, {"1x", "1"}, {"2x", "2"}, {"3x", "3"}});
+      AddChoice(rows, "Guard Multiplier:", "ge_mod_guards", {{"1x", "1"}, {"2x", "2"}, {"3x", "3"}});
       AddChoice(rows, "Spawn Multiplier:", "ge_mod_spawns", {{"1x", "1"}, {"2x", "2"}, {"3x", "3"}});
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
