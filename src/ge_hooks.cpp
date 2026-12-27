@@ -4920,6 +4920,7 @@ void ge_wide_aspect(PPCRegister& f1) {
 void ge_wide_watch_aspect(PPCRegister& f2) {
   if (g_ratio_32x9.load(std::memory_order_relaxed)) f2.f64 = static_cast<double>(32.0f / 9.0f);
 }
+static bool real_aim_gun_view(uint8_t* base, PPCRegister& f1);  // Mods > Real Aim, below
 // The pause watch at 32:9. Raising the watch brings Bond's arm up at the
 // game's 60 degree view, then zooms in on the face. The arm model stops just
 // past the elbow: 21:9 is wide enough to leave that end off the left of the
@@ -4943,6 +4944,7 @@ void ge_wide_watch_hands(PPCRegister& f1) {
                         : std::min(0.1, std::chrono::duration<double>(now - last).count());
   last = now;
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (real_aim_gun_view(base, f1)) return;  // Mods > Real Aim
   const uint32_t player = LD32(base, 0x82F1FAACu);
   const uint32_t cam = LD32(base, 0x8272D54Cu);
   const uint32_t st = player ? LD32(base, player + 0x2E8u) : 0u;
@@ -7545,34 +7547,38 @@ REXCVAR_DEFINE_BOOL(ge_mod_real_aim, false, "Mods",
                     "Single player: aiming brings the gun's sights to the middle of the screen in "
                     "place of the crosshair");
 namespace {
-struct RealAimSpot { uint32_t weapon; float x, y, z; };
+struct RealAimSpot { uint32_t weapon; float x, y, z, zoom; };
 // Where each gun is held while aiming, in the units of its own on-screen
-// position (weapon record +4 / +8 / +0xC): right, up, and toward the eye.
+// position (weapon record +4 / +8 / +0xC): right, up, and toward the eye. Then
+// the view it zooms in to, in degrees up and down (60 = the normal view): the
+// least for pistols, then shotguns, submachine guns and rifles. 0 = the gun's
+// own, which only the rifles have (KF7 30, AR33 20).
 constexpr RealAimSpot kRealAim[] = {
-    {4, 0.f, -7.3f, -24.f},      // PP7
-    {5, 0.f, -7.4f, -24.f},      // PP7 (silenced)
-    {6, 0.f, -8.4f, -22.f},      // DD44 Dostovei
-    {7, 0.f, -10.f, -24.f},      // Klobb
-    {8, -0.6f, -8.4f, -18.f},    // KF7 Soviet
-    {9, 0.f, -10.7f, -28.f},     // ZMG
-    {10, 0.f, -12.6f, -28.f},    // D5K Deutsche
-    {11, 0.f, -12.6f, -28.f},    // D5K (silenced)
-    {12, 0.f, -10.3f, -26.f},    // Phantom
-    {13, 0.f, -15.9f, -26.f},    // US AR33
-    {14, 0.f, -18.3f, -32.f},    // RC-P90
-    {15, 0.f, -8.9f, -19.f},     // Shotgun
-    {16, -1.5f, -14.8f, -19.f},  // Automatic Shotgun
-    {18, 0.f, -9.3f, -26.f},     // Cougar Magnum
-    {19, 0.f, -7.7f, -24.f},     // Golden Gun
-    {20, 0.f, -7.4f, -24.f},     // Silver PP7
-    {21, 0.f, -7.7f, -24.f},     // Gold PP7
-    {22, 0.f, -13.5f, -28.f},    // Moonraker Laser
+    {4, 0.f, -7.3f, -24.f, 52.f},       // PP7
+    {5, 0.f, -7.4f, -24.f, 52.f},       // PP7 (silenced)
+    {6, 0.f, -8.4f, -22.f, 52.f},       // DD44 Dostovei
+    {7, 0.f, -10.6f, -24.f, 40.f},      // Klobb
+    {8, -0.6f, -8.4f, -18.f, 0.f},      // KF7 Soviet
+    {9, 0.f, -11.1f, -28.f, 40.f},      // ZMG
+    {10, 0.f, -12.9f, -28.f, 40.f},     // D5K Deutsche
+    {11, 0.f, -12.9f, -28.f, 40.f},     // D5K (silenced)
+    {12, 0.f, -10.6f, -26.f, 40.f},     // Phantom
+    {13, 0.f, -15.9f, -26.f, 0.f},      // US AR33
+    {14, 0.f, -18.8f, -32.f, 40.f},     // RC-P90
+    {15, 0.f, -8.9f, -19.f, 46.f},      // Shotgun
+    {16, -1.5f, -14.8f, -19.f, 46.f},   // Automatic Shotgun
+    {18, 0.f, -9.3f, -26.f, 52.f},      // Cougar Magnum
+    {19, 0.f, -7.7f, -24.f, 52.f},      // Golden Gun
+    {20, 0.f, -7.4f, -24.f, 52.f},      // Silver PP7
+    {21, 0.f, -7.7f, -24.f, 52.f},      // Gold PP7
+    {22, 0.f, -13.5f, -28.f, 46.f},     // Moonraker Laser
 };
 const RealAimSpot* real_aim_spot(uint32_t weapon) {
   for (const RealAimSpot& spot : kRealAim)
     if (spot.weapon == weapon) return &spot;
   return nullptr;
 }
+double g_real_aim_raised = 0.0;  // 0 = the gun in the game's own place, 1 = at the eye
 }  // namespace
 
 // The current player is aiming this way now.
@@ -7592,8 +7598,8 @@ bool ge_real_aim_on(uint8_t* base) {
 // go on as usual around it.
 void ge_mod_real_aim_gun(PPCRegister& r1, PPCRegister& r14, PPCRegister& r15, PPCRegister& r31) {
   using clock = std::chrono::steady_clock;
-  static double raised = 0.0;  // 0 = the game's own place, 1 = at the eye
   static clock::time_point last{};
+  double& raised = g_real_aim_raised;
   if (r14.u32 != 0) return;
   PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
   const clock::time_point now = clock::now();
@@ -7618,6 +7624,56 @@ void ge_mod_real_aim_gun(PPCRegister& r1, PPCRegister& r14, PPCRegister& r15, PP
   for (const uint32_t off : {0xCCu, 0xD0u, 0xD8u, 0xE0u}) {  // the front is -Z and the top +Y without sway
     STF32(base, r31.u32 + off, LDF32(base, r31.u32 + off) * (1.f - steady));
   }
+}
+
+// The view the weapon in hand zooms in to while aiming, in degrees (0 = none).
+extern "C" REX_FUNC(sub_820A0EB8) {
+  __imp__sub_820A0EB8(ctx, base);
+  if (!ge_real_aim_on(base)) return;
+  const RealAimSpot* spot = real_aim_spot(LD32(base, LD32(base, GE_BONDVIEW_CUR) + 0x928u));
+  if (spot && spot->zoom > 0.f) ctx.f1.f64 = spot->zoom;
+}
+
+// The gun is drawn with its own view (ge_wide_watch_hands). Where the zoom is
+// ours it stays the normal one, so that the gun does not grow over the target.
+static double g_real_aim_own_view = 0.0;  // the view the gun would have had
+static bool real_aim_gun_view(uint8_t* base, PPCRegister& f1) {
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (g_real_aim_raised <= 0.0 || !player || LD32(base, player + GE_OFF_WATCH) != 0u) return false;
+  const RealAimSpot* spot = real_aim_spot(LD32(base, player + 0x928u));
+  if (!spot || spot->zoom <= 0.f || f1.f64 >= 60.0) return false;
+  g_real_aim_own_view = f1.f64;
+  f1.f64 = 60.0;
+  return true;
+}
+// The gun is drawn (0x8209EEDC): the game's own view again. Shots, the mouse's
+// speed and what is drawn next go by the one set last.
+void ge_mod_real_aim_gun_drawn() {
+  if (g_real_aim_own_view <= 0.0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  ge::coop::GuestFrame call(*ctx);
+  ctx->f1.f64 = g_real_aim_own_view;
+  g_real_aim_own_view = 0.0;
+  sub_8210E310(*ctx, base);
+}
+
+// Walking while aiming. The game has the move stick's sideways and forward tilt
+// ready (f29, f16) but uses them only when not aiming: at 0x820BAD80 (r22) and
+// 0x820BAE9C (r17), true takes them all the same.
+bool ge_mod_real_aim_walk() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  return ge_real_aim_on(base);
+}
+// Both speeds are set (player +0x278 sideways, +0x280 forward): slower while
+// aiming. f25 / f24 = lean left / right, what the stick does there otherwise.
+void ge_mod_real_aim_slow(PPCRegister& f24, PPCRegister& f25) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  if (!ge_real_aim_on(base)) return;
+  constexpr float kSpeed = 0.45f;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  STF32(base, player + 0x278u, LDF32(base, player + 0x278u) * kSpeed);
+  STF32(base, player + 0x280u, LDF32(base, player + 0x280u) * kSpeed);
+  f24.f64 = f25.f64 = 0.0;
 }
 
 // Draws the red crosshair (while aiming only).

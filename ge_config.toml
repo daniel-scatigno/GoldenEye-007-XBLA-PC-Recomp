@@ -374,6 +374,31 @@ address = 0x820A96A8
 name = "ge_mod_real_aim_gun"
 registers = ["r1", "r14", "r15", "r31"]
 after_instruction = false
+# ...and walking while aiming: the move stick is let through (sideways, forward),
+# then both speeds are cut.
+[[midasm_hook]]
+address = 0x820BAD80
+name = "ge_mod_real_aim_walk"
+registers = []
+after_instruction = false
+jump_address_on_true = 0x820BAD84
+[[midasm_hook]]
+address = 0x820BAE9C
+name = "ge_mod_real_aim_walk"
+registers = []
+after_instruction = false
+jump_address_on_true = 0x820BAEA0
+[[midasm_hook]]
+address = 0x820BAFAC
+name = "ge_mod_real_aim_slow"
+registers = ["f24", "f25"]
+after_instruction = false
+# ...and the gun, drawn with a view of its own (ge_wide_watch_hands), is done.
+[[midasm_hook]]
+address = 0x8209EEDC
+name = "ge_mod_real_aim_gun_drawn"
+registers = []
+after_instruction = false
 # Mods > Ammo Pickups: f0 = the difficulty's ammo multiplier, just loaded, f13 =
 # the ammo it multiplies. A loose magazine, a weapon, and an ammo box.
 [[midasm_hook]]

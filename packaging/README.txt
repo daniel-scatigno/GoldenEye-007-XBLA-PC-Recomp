@@ -92,10 +92,13 @@ Mods on the main menu changes how single player missions play:
                      beside him is not copied.
   Real Aim           Off (the game's own) or On: aiming brings the gun up to the
                      middle of the screen and you aim with its sights, with no
-                     red crosshair. The sniper rifle keeps its scope. Launchers,
-                     thrown weapons, gadgets, a gun in each hand and the tank
-                     keep the game's own aiming, and so do the control styles
-                     that look up and down with the move stick.
+                     red crosshair. Every gun zooms in: pistols the least, then
+                     shotguns, submachine guns and rifles. You can walk slowly
+                     while aiming, which takes the place of leaning. The sniper
+                     rifle keeps its scope. Launchers, thrown weapons, gadgets,
+                     a gun in each hand and the tank keep the game's own aiming,
+                     and so do the control styles that look up and down with the
+                     move stick.
   Spawn Multiplier   1x (the game's own), 2x or 3x the soldiers a mission sends
                      in as you play, such as after an alarm.
   The two multipliers take effect from the next mission you start. Nothing here
