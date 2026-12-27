@@ -185,6 +185,12 @@ REXCVAR_DEFINE_DOUBLE(gpu_native_lod_bias, 0.5, "GPU",
 REXCVAR_DEFINE_STRING(gpu_native_fxaa, "none", "GPU",
                       "Native renderer: FXAA on top of the MSAA, as the classic renderer's swap_post_effect: none, "
                       "fxaa or fxaa_extreme (the Video page's FXAA row)");
+REXCVAR_DEFINE_BOOL(ge_ambient_shadows, true, "Video",
+                    "Native renderer: soft shading where surfaces meet (corners, under crates and vehicles, around "
+                    "characters). Not with the original graphics");
+REXCVAR_DEFINE_DOUBLE(ge_ambient_shadows_strength, 1.0, "Video", "Ambient shadows: how dark (1 = normal)")
+    .range(0.0, 3.0);
+REXCVAR_DEFINE_BOOL(gpu_native_ao_show, false, "GPU", "Native renderer test: show only the ambient shadows");
 REXCVAR_DEFINE_BOOL(gpu_native_warm_modes, true, "GPU",
                     "Native renderer: draw two hidden frames in the other graphics mode as a level starts, so the "
                     "first switch (F / RB) doesn't stutter");
@@ -3712,6 +3718,7 @@ bool hash_bytes_seh(uint32_t addr, uint32_t bytes, uint64_t* out);
 
 void copy_pending_depth(uint32_t dest, ResolvedTexture& r);
 void depth_will_change();
+void ao_reset();
 
 uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   if (!tex) return 0;
@@ -4359,6 +4366,7 @@ void begin_frame() {
     g.depth_view.reset();
     g.stencil_view.reset();
     g.depth_pass_failed = false;
+    ao_reset();
     REXKRNL_INFO("GENATIVE anti-aliasing: {}x MSAA", uint32_t(want));
     prebuild_scan();  // the scene's pipelines again, for the new sample count
   }
@@ -5174,6 +5182,37 @@ RenderPipeline* pipeline_for(RenderShader* vs, RenderShader* ps, uint64_t vs_has
 // Begin/EndVertices) with stride up_stride, as stream 0.
 // idx_addr != 0: indexed draw, `count` indices from guest memory at idx_addr
 // (32-bit when idx_wide, else 16-bit), read only when the cached list is stale.
+// Ambient shadows: what the pass (ambient_shadows, below) needs to know about
+// the view being drawn, gathered from its draws since the last depth clear.
+struct AoView {
+  uint32_t draws = 0;           // solid draws into the scene
+  bool camera = false;          // the rest is filled in
+  float a = 0, b = 0;           // depth = a + b / distance
+  float px = 0, py = 0;         // the projection's x and y scale
+  float vp[4] = {};             // viewport, scene pixels
+} g_ao_view;
+
+// The camera from a solid draw's constants: the remastered graphics' shaders
+// all have the projection in c3-c6, by rows (x and y scale, then depth and
+// distance from the view's -z), and the view and object matrices elsewhere.
+void ao_note_draw(uint32_t dev) {
+  AoView& v = g_ao_view;
+  ++v.draws;
+  if (v.camera || (g32(dev + 10572) & 0x3F) == 0) return;
+  float m[4][4], vp[6];
+  for (int i = 0; i < 16; ++i) m[i / 4][i % 4] = std::bit_cast<float>(g32(dev + kDevVsConsts + (12 + i) * 4));
+  for (int i = 0; i < 6; ++i) vp[i] = std::bit_cast<float>(g32(dev + kDevViewport + i * 4));
+  // (NaN fails these too: other shaders may keep something else there.)
+  const bool projection = m[0][0] > 0.1f && m[0][0] < 100.0f && m[1][1] > 0.1f && m[1][1] < 100.0f &&
+                          m[0][1] == 0.0f && m[0][2] == 0.0f && m[0][3] == 0.0f && m[1][0] == 0.0f && m[1][2] == 0.0f &&
+                          m[1][3] == 0.0f && m[2][0] == 0.0f && m[2][1] == 0.0f && m[2][2] < -0.9f && m[2][2] > -1.5f &&
+                          m[2][3] < 0.0f && m[3][0] == 0.0f && m[3][1] == 0.0f && m[3][2] == -1.0f && m[3][3] == 0.0f;
+  if (!projection || !(vp[2] > 0) || !(vp[3] > 0) || vp[4] != 0.0f || vp[5] != 1.0f) return;
+  v.a = -m[2][2]; v.b = m[2][3]; v.px = m[0][0]; v.py = m[1][1];
+  for (int i = 0; i < 4; ++i) v.vp[i] = vp[i] * g_scene_scale;
+  v.camera = true;
+}
+
 void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* indices,
                  int32_t base_vertex, uint32_t first, uint32_t up_data, uint32_t up_stride,
                  bool restart_16 = true, uint32_t idx_addr = 0, bool idx_wide = false) {
@@ -5471,6 +5510,7 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     g.depth_written = true;
     ++g.depth_gen;
   }
+  if (g.bound_scene && g_draw_state.z_enable && g_draw_state.z_write && !g_draw_state.blend) ao_note_draw(dev);
   RenderPipeline* pipe = pipeline_for(vs, ps, vsh.hash, g.shaders[g32(dev + kDevPixelShader)].hash, els, topo);
   if (!pipe) { ++g.skipped; ++g.skip_reason[5]; return; }
   g_vs_cb_bytes = g.shaders[vs_obj].cb_bytes;
@@ -7616,6 +7656,294 @@ void depth_will_change() {
   }
 }
 
+// --- Ambient shadows (ge_ambient_shadows) ------------------------------------
+//
+// The game draws the world, clears the depth alone, then draws the gun and the
+// HUD over it. At that clear the scene's depth is the whole world's, so the
+// shading is worked out from it there and multiplied onto the picture: the gun,
+// the HUD and the menus never get any. Three compute passes and a full-screen
+// triangle, all recorded in the frame's list (so Frame Rate's in-between
+// pictures get theirs too):
+//   0  distance from the eye, sample 0 of each pixel's depth
+//   1  how much of each point's surroundings is taken up (McGuire et al.,
+//      "Scalable Ambient Obscurance"), samples turned over 4x4 pixels
+//   2  4x4 average that evens that pattern out, not across edges
+constexpr char kAoShader[] = R"(
+struct Consts {
+  float4 vp;        // viewport: x, y, width, height
+  float a, b;       // depth = a + b / distance
+  float px, py;     // projection scale
+  float radius;     // of the surroundings, world units
+  float strength;
+  float fade_from, fade_to;  // distances over which it disappears
+};
+#ifdef VULKAN
+[[vk::push_constant]] ConstantBuffer<Consts> c;
+#else
+ConstantBuffer<Consts> c : register(b0);
+#endif
+#ifdef MSAA
+Texture2DMS<float> depth : register(t0);
+#else
+Texture2D<float> depth : register(t0);
+#endif
+Texture2D<float> src : register(t1);     // pass 1: distance; pass 2: shading
+Texture2D<float> dist : register(t2);    // pass 2: distance
+[[vk::image_format("r32f")]] RWTexture2D<float> dst : register(u3);
+static const float kFar = 1e9;
+
+float3 position(int2 p, float w) {
+  const float2 n = (float2(p) + 0.5 - c.vp.xy) / c.vp.zw * 2.0 - 1.0;
+  return float3(n.x * w / c.px, -n.y * w / c.py, w);
+}
+
+#if PASS == 0
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+  const int2 p = int2(id.xy) + int2(c.vp.xy);
+  if (any(id.xy >= uint2(c.vp.zw))) return;
+#ifdef MSAA
+  const float d = depth.Load(p, 0);
+#else
+  const float d = depth.Load(int3(p, 0));
+#endif
+  dst[p] = d >= 1.0 ? kFar : min(c.b / min(d - c.a, -1e-7), kFar);
+}
+#elif PASS == 1
+static const int kSamples = 16;
+static const float kTurns = 5.0;
+static const float kDarkest = 0.55;  // takes at most this much of the light
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+  const int2 lo = int2(c.vp.xy), hi = lo + int2(c.vp.zw) - 1, p = int2(id.xy) + lo;
+  if (any(p > hi)) return;
+  const float w = src.Load(int3(p, 0));
+  const float fade = saturate((c.fade_to - w) / (c.fade_to - c.fade_from));
+  const float reach = min(c.radius * c.py * c.vp.w * 0.5 / w, c.vp.w * 0.2);  // in pixels
+  if (fade <= 0.0 || reach < 1.5) { dst[p] = 1.0; return; }
+  // The surface's direction, from the neighbours on the nearer side of any edge.
+  const float3 o = position(p, w);
+  const float l = src.Load(int3(max(p.x - 1, lo.x), p.y, 0)), r = src.Load(int3(min(p.x + 1, hi.x), p.y, 0));
+  const float u = src.Load(int3(p.x, max(p.y - 1, lo.y), 0)), d = src.Load(int3(p.x, min(p.y + 1, hi.y), 0));
+  const bool left = p.x == hi.x || (p.x > lo.x && abs(l - w) < abs(r - w));
+  const bool up = p.y == hi.y || (p.y > lo.y && abs(u - w) < abs(d - w));
+  const float3 dx = left ? o - position(p - int2(1, 0), l) : position(p + int2(1, 0), r) - o;
+  const float3 dy = up ? o - position(p - int2(0, 1), u) : position(p + int2(0, 1), d) - o;
+  float3 n = normalize(cross(dx, dy));
+  if (dot(n, o) > 0.0) n = -n;
+
+  static const float kOrder[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+  const float turn = kOrder[(p.y & 3) * 4 + (p.x & 3)] / 16.0;
+  const float r2 = c.radius * c.radius, bias = c.radius * 0.02 + w * 0.002;
+  float sum = 0.0;
+  for (int i = 0; i < kSamples; ++i) {
+    const float t = (i + turn) / kSamples;
+    const float angle = 6.2831853 * (t * kTurns + turn);
+    const int2 q = clamp(p + int2(round(float2(cos(angle), sin(angle)) * max(t * reach, 1.0))), lo, hi);
+    const float3 v = position(q, src.Load(int3(q, 0))) - o;
+    const float vv = dot(v, v), f = max(r2 - vv, 0.0) / r2;
+    sum += f * f * f * max((dot(v, n) - bias) / (vv + 0.01 * r2), 0.0);
+  }
+  // Soft at the dark end: the levels have shading of their own painted in, and
+  // up close a corner would turn black otherwise.
+  dst[p] = 1.0 - kDarkest * fade * (1.0 - exp(-sum * c.strength * c.radius / kSamples));
+}
+#else
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+  const int2 lo = int2(c.vp.xy), hi = lo + int2(c.vp.zw) - 1, p = int2(id.xy) + lo;
+  if (any(p > hi)) return;
+  const float w = dist.Load(int3(p, 0));
+  float sum = 0.0, weight = 0.0;
+  if (w < c.fade_to)
+    for (int y = -2; y < 2; ++y)
+      for (int x = -2; x < 2; ++x) {
+        const int2 q = clamp(p + int2(x, y), lo, hi);
+        const float k = max(0.0, 1.0 - abs(dist.Load(int3(q, 0)) - w) / (c.radius * 0.25 + w * 0.01));
+        sum += src.Load(int3(q, 0)) * k;
+        weight += k;
+      }
+  dst[p] = weight > 0.0 ? sum / weight : 1.0;
+}
+#endif
+)";
+constexpr char kAoVertexShader[] = R"(
+float4 main(uint i : SV_VertexID) : SV_Position {  // one triangle over the whole viewport
+  return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+)";
+constexpr char kAoPixelShader[] = R"(
+Texture2D<float> shade : register(t0);
+float4 main(float4 p : SV_Position) : SV_Target0 { return float4(shade.Load(int3(p.xy, 0)).xxx, 1.0); }
+)";
+
+struct AoConsts {
+  float vp[4];
+  float a, b, px, py;
+  float radius, strength, fade_from, fade_to;
+};
+
+struct AoPass {
+  bool failed = false, show = false;
+  std::unique_ptr<RenderPipelineLayout> layout, draw_layout;
+  std::unique_ptr<RenderShader> shaders[3], vs, ps;
+  std::unique_ptr<RenderPipeline> pipes[3], draw_pipe;
+  std::unique_ptr<RenderTexture> dist, raw, smooth;
+  std::unique_ptr<RenderTextureView> depth_view;
+  std::unique_ptr<RenderDescriptorSet> sets[3], draw_set;
+} g_ao;
+
+// The scene targets are about to be made again (Anti-Aliasing changed; no frame is in flight).
+void ao_reset() { g_ao = {}; }
+
+RenderDescriptorSetBuilder ao_set_builder() {
+  RenderDescriptorSetBuilder sb;
+  sb.begin();
+  sb.addTexture(0);
+  sb.addTexture(1);
+  sb.addTexture(2);
+  sb.addReadWriteTexture(3);
+  sb.end();
+  return sb;
+}
+
+bool ao_ensure() {
+  AoPass& ao = g_ao;
+  const bool show = REXCVAR_GET(gpu_native_ao_show);
+  if (ao.draw_pipe && ao.show == show) return true;
+  if (ao.failed) return false;
+  ao.failed = true;  // until it is up
+  const RenderShaderFormat format = g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL;
+  auto compile = [&](const std::string& source, const wchar_t* profile) -> std::unique_ptr<RenderShader> {
+    std::vector<uint8_t> code;
+    std::string errors;
+    if (ge::native_shaders::CompileDxil(source, profile, code, errors))
+      return g.device->createShader(code.data(), code.size(), "main", format);
+    REXKRNL_WARN("GENATIVE ambient shadows shader: {}", errors.substr(0, 400));
+    return nullptr;
+  };
+  if (!ao.layout) {
+    std::string head = g.msaa.sampleCount > 1 ? "#define MSAA 1\n" : "";
+    if (g_vulkan) head += "#define VULKAN 1\n";
+    RenderPipelineLayoutBuilder lb;
+    lb.begin();
+    lb.addPushConstant(0, 0, sizeof(AoConsts), RenderShaderStageFlag::COMPUTE);
+    lb.addDescriptorSet(ao_set_builder());
+    lb.end();
+    ao.layout = lb.create(g.device.get());
+    for (int i = 0; i < 3; ++i) {
+      ao.shaders[i] = compile(head + "#define PASS " + std::to_string(i) + "\n" + kAoShader, L"cs_6_0");
+      if (!ao.shaders[i]) return false;
+      ao.pipes[i] = g.device->createComputePipeline(
+          RenderComputePipelineDesc(ao.layout.get(), ao.shaders[i].get(), 8, 8, 1));
+      if (!ao.pipes[i]) return false;
+    }
+    ao.vs = compile(kAoVertexShader, L"vs_6_0");
+    ao.ps = compile(kAoPixelShader, L"ps_6_0");
+    if (!ao.vs || !ao.ps) return false;
+    const RenderTextureDesc desc =
+        RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1, RenderFormat::R32_FLOAT, kStorageTexture);
+    ao.dist = g.device->createTexture(desc);
+    ao.raw = g.device->createTexture(desc);
+    ao.smooth = g.device->createTexture(desc);
+    if (!ao.dist || !ao.raw || !ao.smooth) return false;
+    ao.depth_view = g.scene_depth->createTextureView(RenderTextureViewDesc::Texture2D(kDepthFormat));
+    const RenderTexture* in[3] = {ao.raw.get(), ao.dist.get(), ao.raw.get()};  // t1 of each pass (0 reads none)
+    const RenderTexture* out[3] = {ao.dist.get(), ao.raw.get(), ao.smooth.get()};
+    for (int i = 0; i < 3; ++i) {
+      ao.sets[i] = ao_set_builder().create(g.device.get());
+      ao.sets[i]->setTexture(0, g.scene_depth.get(), RenderTextureLayout::SHADER_READ, ao.depth_view.get());
+      ao.sets[i]->setTexture(1, in[i], RenderTextureLayout::SHADER_READ);
+      ao.sets[i]->setTexture(2, ao.dist.get(), RenderTextureLayout::SHADER_READ);
+      ao.sets[i]->setTexture(3, out[i], RenderTextureLayout::GENERAL);
+    }
+    RenderDescriptorSetBuilder sb;
+    sb.begin();
+    sb.addTexture(0);
+    sb.end();
+    ao.draw_set = sb.create(g.device.get());
+    ao.draw_set->setTexture(0, ao.smooth.get(), RenderTextureLayout::SHADER_READ);
+    RenderPipelineLayoutBuilder db;
+    db.begin();
+    db.addDescriptorSet(sb);
+    db.end();
+    ao.draw_layout = db.create(g.device.get());
+  }
+  RenderGraphicsPipelineDesc d;
+  d.pipelineLayout = ao.draw_layout.get();
+  d.vertexShader = ao.vs.get();
+  d.pixelShader = ao.ps.get();
+  d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+  d.cullMode = RenderCullMode::NONE;
+  d.multisampling = g.msaa;
+  d.renderTargetFormat[0] = kSceneFormat;
+  d.renderTargetCount = 1;
+  d.depthTargetFormat = kDepthFormat;
+  RenderBlendDesc blend = RenderBlendDesc::Copy();
+  if (!show) {  // picture x shading, its alpha untouched
+    blend.blendEnabled = true;
+    blend.srcBlend = RenderBlend::ZERO;
+    blend.dstBlend = RenderBlend::SRC_COLOR;
+    blend.srcBlendAlpha = RenderBlend::ZERO;
+    blend.dstBlendAlpha = RenderBlend::ONE;
+  }
+  d.renderTargetBlend[0] = blend;
+  ao.draw_pipe = g.device->createGraphicsPipeline(d);
+  ao.show = show;
+  if (!pipeline_valid(ao.draw_pipe.get())) { ao.draw_pipe.reset(); return false; }
+  ao.failed = false;
+  return true;
+}
+
+// Before a clear of the scene's depth: `depth_only` is the one between the
+// world and the gun.
+void ambient_shadows(bool depth_only) {
+  const AoView view = g_ao_view;
+  g_ao_view = {};
+  constexpr uint32_t kMinDraws = 4;  // (the sky has a depth clear of its own after it)
+  if (!depth_only || !view.camera || view.draws < kMinDraws || !g_depth_copy || !REXCVAR_GET(ge_ambient_shadows)) return;
+  if (g32(0x82423E00u) == 90u || gmem()[0x82F0DF11u] != 0) return;  // the front end; original graphics
+  const bool first = !g_ao.draw_pipe;
+  if (!ao_ensure()) return;
+  if (first) REXKRNL_INFO("GENATIVE ambient shadows: {}x{}, depth {} {}, projection {} {}, viewport {} {} {} {}", g_scene_w, g_scene_h,
+                          view.a, view.b, view.px, view.py, view.vp[0], view.vp[1], view.vp[2], view.vp[3]);
+  AoConsts c;
+  std::memcpy(c.vp, view.vp, sizeof(c.vp));
+  c.vp[0] = std::clamp(std::floor(c.vp[0]), 0.0f, float(g_scene_w));
+  c.vp[1] = std::clamp(std::floor(c.vp[1]), 0.0f, float(g_scene_h));
+  c.vp[2] = std::min(std::ceil(c.vp[2]), float(g_scene_w) - c.vp[0]);
+  c.vp[3] = std::min(std::ceil(c.vp[3]), float(g_scene_h) - c.vp[1]);
+  if (c.vp[2] < 8 || c.vp[3] < 8) return;
+  c.a = view.a; c.b = view.b; c.px = view.px; c.py = view.py;
+  c.radius = 70.0f;
+  c.strength = 3.2f * float(REXCVAR_GET(ge_ambient_shadows_strength));
+  c.fade_from = 2000.0f;
+  c.fade_to = 4000.0f;
+  AoPass& ao = g_ao;
+  RenderTexture* out[3] = {ao.dist.get(), ao.raw.get(), ao.smooth.get()};
+  g.cmd->barriers(RenderBarrierStage::COMPUTE, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::SHADER_READ),
+                                                RenderTextureBarrier(ao.raw.get(), RenderTextureLayout::SHADER_READ)});
+  g.cmd->setComputePipelineLayout(ao.layout.get());
+  for (int i = 0; i < 3; ++i) {
+    g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(out[i], RenderTextureLayout::GENERAL));
+    g.cmd->setPipeline(ao.pipes[i].get());
+    g.cmd->setComputePushConstants(0, &c, 0, sizeof(c));
+    g.cmd->setComputeDescriptorSet(ao.sets[i].get(), 0);
+    g.cmd->dispatch((uint32_t(c.vp[2]) + 7) / 8, (uint32_t(c.vp[3]) + 7) / 8, 1);
+    g.cmd->barriers(i < 2 ? RenderBarrierStage::COMPUTE : RenderBarrierStage::GRAPHICS,
+                    RenderTextureBarrier(out[i], RenderTextureLayout::SHADER_READ));
+  }
+  g.bound_fb = nullptr;
+  bind_target();  // (puts the depth back to DEPTH_WRITE)
+  const RenderViewport viewport(c.vp[0], c.vp[1], c.vp[2], c.vp[3]);
+  const RenderRect scissor(int32_t(c.vp[0]), int32_t(c.vp[1]), int32_t(c.vp[0] + c.vp[2]), int32_t(c.vp[1] + c.vp[3]));
+  g.cmd->setViewports(&viewport, 1);
+  g.cmd->setScissors(&scissor, 1);
+  g.cmd->setGraphicsPipelineLayout(ao.draw_layout.get());
+  g.cmd->setGraphicsDescriptorSet(ao.draw_set.get(), 0);
+  g.cmd->setPipeline(ao.draw_pipe.get());
+  g.cmd->drawInstanced(3, 1, 0, 0);
+  g.layout_bound = false;  // the next draw binds the game's layout again
+  prof_mark("ambient shadows");
+}
+
 // Resolve: the bound target's colour into a texture keyed by the guest
 // destination (depth: native_depth_resolve); the game resolves each EDRAM tile
 // separately, so repeats with no draws in between are skipped. Flags (XDK):
@@ -7901,6 +8229,7 @@ extern "C" REX_FUNC(sub_821974B8) {
                                        (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f));
     }
     if ((flags & 0x30) && g.bound_scene) {
+      ambient_shadows((flags & 1) == 0);
       depth_will_change();
       g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF);
       g.depth_clear = float(ctx.f1.f64);

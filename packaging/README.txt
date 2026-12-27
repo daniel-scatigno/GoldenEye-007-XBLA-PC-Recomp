@@ -140,6 +140,11 @@ Help & Options on the main menu holds the PC settings:
                      refresh rate turns V-Sync off so that rate runs
                      (the extra pictures can tear); turning V-Sync on
                      sets it to Display. Off in split-screen.
+                     The new renderer also adds soft ambient shadows to
+                     the remastered graphics (corners, under objects).
+                     To turn them off, put ge_ambient_shadows = false in
+                     ge.toml; ge_ambient_shadows_strength (0 to 3, 1 by
+                     default) sets how dark they are.
   Audio Settings     music volume and sound effects volume, Speakers
                      (Surround, Stereo or Mono), Bass in Stereo (adds the
                      bass channel to stereo and mono sound) and Mute When
