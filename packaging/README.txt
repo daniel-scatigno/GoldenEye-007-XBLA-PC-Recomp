@@ -165,6 +165,13 @@ Help & Options on the main menu holds the PC settings:
                      to the centre of the screen; off keeps both centred
                      when not aiming. One setting for mouse and controller.
   Check for Updates  asks GitHub for a newer version (see UPDATING)
+  Erase Progress     starts over: erases completed missions, best times,
+                     unlocked cheats and 007 mode, after asking. Settings
+                     are kept. The old save is copied first to a dated
+                     folder in resources\userdata\save-backups (or in the
+                     saves folder you chose). To get it back, close the
+                     game and copy the folder inside the dated one
+                     (B13EBABEBABEBABE) over the one in userdata.
 
 MULTIPLAYER OVER LAN OR A VIRTUAL LAN
 -------------------------------------

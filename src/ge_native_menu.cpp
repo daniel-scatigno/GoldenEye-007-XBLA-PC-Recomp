@@ -1,10 +1,10 @@
 // ge - native PC settings pages inside the game's own Help & Options menu.
 //
 // Help & Options (menu 33) normally lists five rows from a table of text ids at
-// 0x8272C344. We give it eleven:
+// 0x8272C344. We give it twelve:
 //   How to Play | Keyboard & Mouse | Gamepad Settings | Gamepad Look |
 //   Video Settings | Audio Settings | Online Settings | Other Settings |
-//   Check for Updates | Credits | Done
+//   Check for Updates | Erase Progress | Credits | Done
 // The PC rows open the game's Other Settings page (menu 35) with a page
 // flag set; while the flag is set, the Other Settings draw and update
 // functions are skipped and our own rows are drawn with the game's own text,
@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -67,6 +68,7 @@
 #include <mutex>
 
 #include "ge_lan_adapters.h"  // Online Settings' LAN Address
+#include "ge_paths.h"         // UserDataRoot (Erase Progress keeps a copy of the save)
 #if defined(_WIN32)
 #include "ge_update.h"      // Check for Updates (WinHTTP; the launcher exe installs)
 #else
@@ -142,7 +144,7 @@ bool EnsureGuestBlocks(uint8_t* base) {
   if (g_string_block) return true;
   auto* mem = rex::system::kernel_state()->memory();
   g_string_block = mem->SystemHeapAlloc(kCustomCount * kCustomChars * 2);
-  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (ten used)
+  g_help_table = mem->SystemHeapAlloc(16 * 4);  // Help & Options rows (twelve used)
   if (!g_string_block || !g_help_table) return false;
   std::memset(base + g_string_block, 0, kCustomCount * kCustomChars * 2);
   return true;
@@ -176,6 +178,7 @@ enum : uint32_t {
   kTxtLevelTitles,  // three: Dam, Frigate, Depot
   kTxtMods = kTxtLevelTitles + 3,
   kTxtModsHint,
+  kTxtErase,
   kTxtFirstDynamic = kCustomBase + 16,  // page labels and values, rewritten per frame
 };
 
@@ -186,7 +189,7 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Mods };
+enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Mods, Erase };
 Page g_page = Page::None;
 bool g_leave_page = false;  // a Done row asked to go back to the menu before
 
@@ -685,6 +688,103 @@ void BuildUpdatePage(std::vector<Row>& rows) {
   }
 }
 
+// ------------------------------------------------------- Erase Progress ---
+// Help & Options > Erase Progress asks first, then clears what the game counts
+// as progress in the player's profile: from +792 (the N64 save layout, see
+// ge_unlock_all in ge_hooks.cpp) the 007 mode flag (+0), the unlocked cheats
+// (+6..+8) and the best times (+10, 60 of 10 bits; 0 = not completed). The
+// options between them (+1..+5) stay. The save on the disk is copied first, to
+// <userdata>/save-backups/<date-time>/<profile>/584108A9; without that copy
+// nothing is erased.
+enum class EraseState { Ask, Done, NotReady, BackupFailed };
+EraseState g_erase_state = EraseState::Ask;
+std::string g_erase_backup;  // the copy's folder name; empty when there was no save file
+
+bool BackUpSaves(std::string& name) {
+  namespace fs = std::filesystem;
+  name.clear();
+  try {
+    const fs::path root = ge::UserDataRoot();
+    const std::time_t now = std::time(nullptr);
+    char stamp[32] = "";
+    if (const std::tm* tm = std::localtime(&now)) std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", tm);
+    if (!stamp[0]) return false;
+    for (const auto& profile : fs::directory_iterator(root)) {
+      const fs::path saves = profile.path() / "584108A9";
+      if (!fs::exists(saves / "00000001" / "beansave.dat")) continue;
+      const fs::path to = root / "save-backups" / stamp / profile.path().filename() / "584108A9";
+      fs::create_directories(to);
+      fs::copy(saves, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      name = stamp;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    REXLOG_ERROR("[erase] could not copy the save: {}", e.what());
+    return false;
+  }
+}
+
+void EraseProgress() {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const PPCContext saved = *ctx;
+  sub_820EA630(*ctx, base);  // the profile whose progress the menus show
+  const uint32_t profile = ctx->r3.u32;
+  *ctx = saved;
+  // +1358 = its save has been read, +1359 = it can be saved.
+  if (!profile || !base[profile + 1358u] || !base[profile + 1359u]) {
+    g_erase_state = EraseState::NotReady;
+    return;
+  }
+  if (!BackUpSaves(g_erase_backup)) {
+    g_erase_state = EraseState::BackupFailed;
+    return;
+  }
+  // The Setup extra that completes everything would do so again within a second.
+  if (GetB("ge_unlock_all")) SetS("ge_unlock_all", "false");
+  const uint32_t save = profile + 792u;
+  base[save] = 0;
+  std::memset(base + save + 6u, 0, 3);
+  std::memset(base + save + 10u, 0, 75);
+  // Cheats switched on in the cheat menu (a byte each, 0..80), now locked.
+  std::memset(base + 0x82F60DD8u, 0, 81);
+  // Mark the profile and start its save, as the game does after a mission (sub_820E9910).
+  ctx->r3.u64 = profile;
+  sub_82183FC8(*ctx, base);
+  ctx->r3.u64 = profile;
+  sub_82185AB0(*ctx, base);
+  *ctx = saved;
+  g_erase_state = EraseState::Done;
+  REXLOG_INFO("[erase] progress erased; copy of the old save: {}", g_erase_backup.empty() ? "none" : g_erase_backup);
+}
+
+void BuildErasePage(std::vector<Row>& rows) {
+  rows.push_back(Row{RowKind::Label, "ERASE PROGRESS"});
+  switch (g_erase_state) {
+    case EraseState::Ask:
+      // Kept short: a second click where Erase Progress was must not land on Erase Everything.
+      AddTextLines(rows, "Erases completed missions, best times, unlocked cheats and 007 mode.");
+      AddTextLines(rows, "Settings stay. A save copy is kept.");
+      rows.push_back(Row{RowKind::Label, ""});
+      AddAction(rows, "Erase Everything", [] { EraseProgress(); });
+      AddAction(rows, "Cancel", [] { g_leave_page = true; });
+      return;
+    case EraseState::Done:
+      AddTextLines(rows, "Your progress was erased.");
+      if (!g_erase_backup.empty()) {
+        AddTextLines(rows, "The old save was copied to the saves folder, in save-backups:");
+        AddTextLines(rows, g_erase_backup);
+      }
+      break;
+    case EraseState::NotReady:
+      AddTextLines(rows, "The save is not loaded, so nothing was erased. Please try again.");
+      break;
+    case EraseState::BackupFailed:
+      AddTextLines(rows, "The old save could not be copied, so nothing was erased.");
+      break;
+  }
+  AddAction(rows, "Done", [] { g_leave_page = true; });
+}
+
 std::vector<Row> BuildPage(Page page) {
   std::vector<Row> rows;
   switch (page) {
@@ -951,6 +1051,9 @@ std::vector<Row> BuildPage(Page page) {
     }
     case Page::Update:
       BuildUpdatePage(rows);
+      break;
+    case Page::Erase:
+      BuildErasePage(rows);
       break;
     case Page::None:
       break;
@@ -1408,10 +1511,10 @@ bool ge_str_lookup(PPCRegister& r3) {
 
 // --- Help & Options (menu 33) ---------------------------------------------
 // Rows: 0 How to Play, 1 Keyboard & Mouse, 2 Gamepad, 3 Gamepad Look, 4 Video,
-//       5 Audio, 6 Online, 7 Other Settings, 8 Check for Updates, 9 Credits,
-//       10 Done.
+//       5 Audio, 6 Online, 7 Other Settings, 8 Check for Updates, 9 Erase
+//       Progress, 10 Credits, 11 Done.
 namespace {
-constexpr int kHelpRows = 11;
+constexpr int kHelpRows = 12;
 // Which part of the game's Other Settings page (menu 35) is shown, while no
 // page of ours is (g_page == Page::None): Audio Settings = its two volume
 // bars, Other Settings = the rows below them.
@@ -1429,13 +1532,14 @@ void PrepareHelpTable(uint8_t* base) {
   SetCustomText(base, kTxtOnline, "Online Settings");
   SetCustomText(base, kTxtUpdates, "Check for Updates");
   SetCustomText(base, kTxtGamepadLook, "Gamepad Look");
+  SetCustomText(base, kTxtErase, "Erase Progress");
   const uint32_t ids[kHelpRows] = {0x9D55, kTxtKeyboard, kTxtGamepad, kTxtGamepadLook, kTxtVideo, kTxtAudio,
-                                   kTxtOnline, 0x9D54, kTxtUpdates, 0x9D67, 0x9D66};
+                                   kTxtOnline, 0x9D54, kTxtUpdates, kTxtErase, 0x9D67, 0x9D66};
   for (int i = 0; i < kHelpRows; ++i) ST32(base, g_help_table + i * 4, ids[i]);
-  // Eleven rows need a tighter column than the original five; Done stays
-  // where it was with ten (112 + 9 * 19.5 = 98 + 10 * 19 = 288).
-  STF32(base, kHelpY0, 98.0f);
-  STF32(base, kHelpSpacing, 19.0f);
+  // Twelve rows need a tighter column than the original five; Done stays
+  // where it was with eleven (98 + 10 * 19 = 90 + 11 * 18 = 288).
+  STF32(base, kHelpY0, 90.0f);
+  STF32(base, kHelpSpacing, 18.0f);
   // Gamepad Settings (only opened from here) has a sixth row, Vibration: its
   // rows go 18 apart instead of 20, so the last stays clear of the screen's
   // bottom edge (205 + 5 * 18 = 295). Its draw and hover both read this.
@@ -1449,7 +1553,7 @@ void ge_help_draw_table(PPCRegister& r26) {
   PrepareHelpTable(base);
   if (g_help_table) r26.u64 = g_help_table;
 }
-// Draw loop end: after `addi r11,r26,20` make it eight entries.
+// Draw loop end: after `addi r11,r26,20` make it kHelpRows entries.
 void ge_help_draw_end(PPCRegister& r11, PPCRegister& r26) {
   r11.u64 = r26.u32 + kHelpRows * 4;
 }
@@ -1486,7 +1590,12 @@ void ge_help_route(PPCRegister& r9) {
       StartUpdateCheck();
       r9.u64 = 2;
       break;
-    case 9: r9.u64 = 3; break;                                  // Credits
+    case 9:                                                     // Erase Progress
+      g_page = Page::Erase;
+      g_erase_state = EraseState::Ask;
+      r9.u64 = 2;
+      break;
+    case 10: r9.u64 = 3; break;                                 // Credits
     default: r9.u64 = 4; break;                                 // Done
   }
   g_hover = -1;
