@@ -95,10 +95,13 @@ Mods on the main menu changes how single player missions play:
                      red crosshair. Every gun zooms in: pistols the least, then
                      shotguns, submachine guns and rifles. You can walk slowly
                      while aiming, which takes the place of leaning. The sniper
-                     rifle keeps its scope. Launchers, thrown weapons, gadgets,
-                     a gun in each hand and the tank keep the game's own aiming,
-                     and so do the control styles that look up and down with the
-                     move stick.
+                     rifle keeps its scope. With a gun in each hand there is no
+                     aiming: the left mouse button (Fire) or left trigger
+                     fires the left gun, and the right mouse button (Aim) or
+                     right trigger the right one.
+                     Launchers, thrown weapons, gadgets and the tank keep the
+                     game's own aiming, and so do the control styles that look
+                     up and down with the move stick.
   Spawn Multiplier   1x (the game's own), 2x or 3x the soldiers a mission sends
                      in as you play, such as after an alarm.
   The two multipliers take effect from the next mission you start. Nothing here

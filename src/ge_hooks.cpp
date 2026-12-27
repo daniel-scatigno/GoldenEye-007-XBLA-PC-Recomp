@@ -6737,6 +6737,7 @@ static void ge_watch_kbd_input(uint8_t* base) {
                                               ((GetAsyncKeyState(VK_RETURN) & 0x8000) ? BTN_START : 0))));
 }
 
+bool ge_mod_two_guns(uint8_t* base);  // Mods > Real Aim, below
 // Keyboard and mouse buttons -> the slot-0 pad (ge_inject_keyboard, focused only).
 static void ge_keyboard_buttons(uint8_t* base) {
   g_menu_back_keys = LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE;
@@ -6748,7 +6749,11 @@ static void ge_keyboard_buttons(uint8_t* base) {
   if (ge_key_down("ge_key_b")) add |= BTN_B;
   if (ge_key_down("ge_key_x")) add |= BTN_X;
   if (ge_key_down("ge_key_y")) add |= BTN_Y;
-  if (ge_key_down("ge_key_lb")) add |= BTN_LSHOULDER;
+  // Mods > Real Aim, a gun in each hand: on the pad the right trigger fires the
+  // right gun and the left one the left. Fire and Aim are the left and the right
+  // mouse button, so there they go the other way round, each to its own side.
+  const bool two_guns = ge_mod_two_guns(base);
+  if (!two_guns && ge_key_down("ge_key_lb")) add |= BTN_LSHOULDER;
   if (ge_key_down("ge_key_rb")) add |= BTN_RSHOULDER;
   if (ge_key_down("ge_key_l3")) add |= BTN_LTHUMB;
   if (ge_key_down("ge_key_r3")) add |= BTN_RTHUMB;
@@ -6772,8 +6777,9 @@ static void ge_keyboard_buttons(uint8_t* base) {
   }
   if (add) ST16(base, GE_PAD0 + 0, LD16(base, GE_PAD0 + 0) | add);
 
-  if (ge_key_down("ge_key_lt")) base[GE_PAD0 + 2] = 0xFF;
-  if (ge_key_down("ge_key_rt")) base[GE_PAD0 + 3] = 0xFF;
+  const bool aim_key = ge_key_down("ge_key_lt") || (two_guns && ge_key_down("ge_key_lb"));
+  if (aim_key) base[GE_PAD0 + (two_guns ? 3 : 2)] = 0xFF;
+  if (ge_key_down("ge_key_rt")) base[GE_PAD0 + (two_guns ? 2 : 3)] = 0xFF;
 
   int16_t lx = 0, ly = 0;
   if (ge_key_down("ge_key_mv_left")) lx = -32767;
@@ -7539,8 +7545,9 @@ static bool ge_mod_solo(uint8_t* base) {
 // Mods > Real Aim. While aiming, the gun comes up to the middle of the screen,
 // its sights on the point the shots go to, and the game's red crosshair is not
 // drawn. Only guns with sights that work this way are in the table: the sniper
-// rifle keeps its scope, and knives, grenades, mines and gadgets, a gun in each
-// hand, and the tank keep the game's own aiming. So do control styles that look
+// rifle keeps its scope, and knives, grenades, mines and gadgets and the tank
+// keep the game's own aiming. With a gun in each hand there is no aiming: the
+// two buttons fire one each (below). Also left alone are control styles that look
 // with the move stick (ge_pad_look leaves those alone): there the crosshair
 // leaves the middle.
 REXCVAR_DEFINE_BOOL(ge_mod_real_aim, false, "Mods",
@@ -7674,6 +7681,50 @@ void ge_mod_real_aim_slow(PPCRegister& f24, PPCRegister& f25) {
   STF32(base, player + 0x278u, LDF32(base, player + 0x278u) * kSpeed);
   STF32(base, player + 0x280u, LDF32(base, player + 0x280u) * kSpeed);
   f24.f64 = f25.f64 = 0.0;
+}
+
+// A gun in each hand: nobody aims down two, so the left trigger fires the left
+// gun and the right trigger the right one, and so do the left and right mouse
+// button (ge_keyboard_buttons). The game's own trigger fires one, then the other.
+bool ge_mod_two_guns(uint8_t* base) {
+  if (!REXCVAR_GET(ge_mod_real_aim) || LD32(base, GE_CURRENT_STAGE) == GE_TITLE_STAGE) return false;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (!player || LD32(base, player + 0x928u) == 0u || LD32(base, player + 0xCD0u) == 0u) return false;
+  if (LD32(base, player + GE_OFF_WATCH) != 0u) return false;
+  if (LD32(base, GE_IN_TANK_FLAG) == 1u && LD32(base, GE_PLAYER_TANK_PROP) != 0u) return false;
+  return ge_mod_solo(base);
+}
+namespace {
+bool g_dual_on = false;  // this update of the player has it
+bool g_dual_left = false, g_dual_right = false;
+}  // namespace
+// Where the buttons (r28) would start aiming; true skips that. 0x30 = the aim
+// buttons; 0x20000 = the change-weapon button, with which triggers don't fire.
+bool ge_mod_dual_buttons(PPCRegister& r28) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  g_dual_on = ge_mod_two_guns(base);
+  if (!g_dual_on) return false;
+  g_dual_left = (r28.u32 & 0x30u) != 0 && (r28.u32 & 0x20000u) == 0;
+  ST32(base, LD32(base, GE_BONDVIEW_CUR) + GE_OFF_AIM_MODE, 0u);
+  return true;
+}
+// The trigger update (sub_820AD538, r3 = pressed), later in the same update:
+// either button counts. Not once dead (+0x1FC), as r3.
+void ge_mod_dual_trigger(PPCRegister& r3) {
+  if (!g_dual_on) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (LDF32(base, player + 0x1FCu) >= 0.f) g_dual_left = false;
+  g_dual_right = r3.u32 != 0;
+  if (g_dual_left) r3.u64 = 1;
+}
+// It has chosen who fires: r1+0x50 the right gun, r1+0x54 the left.
+void ge_mod_dual_hands(PPCRegister& r1) {
+  if (!g_dual_on) return;
+  g_dual_on = false;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  ST32(base, r1.u32 + 0x50u, g_dual_right ? 1u : 0u);
+  ST32(base, r1.u32 + 0x54u, g_dual_left ? 1u : 0u);
 }
 
 // Draws the red crosshair (while aiming only).

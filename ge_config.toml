@@ -399,6 +399,23 @@ address = 0x8209EEDC
 name = "ge_mod_real_aim_gun_drawn"
 registers = []
 after_instruction = false
+# ...and a gun in each hand: the aim trigger does not aim but fires the left one.
+[[midasm_hook]]
+address = 0x820B9AEC
+name = "ge_mod_dual_buttons"
+registers = ["r28"]
+after_instruction = false
+jump_address_on_true = 0x820B9B38
+[[midasm_hook]]
+address = 0x820AD548
+name = "ge_mod_dual_trigger"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820AD9D0
+name = "ge_mod_dual_hands"
+registers = ["r1"]
+after_instruction = false
 # Mods > Ammo Pickups: f0 = the difficulty's ammo multiplier, just loaded, f13 =
 # the ammo it multiplies. A loose magazine, a weapon, and an ammo box.
 [[midasm_hook]]
