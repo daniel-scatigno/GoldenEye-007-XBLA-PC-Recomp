@@ -7554,22 +7554,22 @@ struct RealAimSpot { uint32_t weapon; float x, y, z, zoom; };
 // least for pistols, then shotguns, submachine guns and rifles. 0 = the gun's
 // own, which only the rifles have (KF7 30, AR33 20).
 constexpr RealAimSpot kRealAim[] = {
-    {4, 0.f, -7.3f, -24.f, 52.f},       // PP7
-    {5, 0.f, -7.4f, -24.f, 52.f},       // PP7 (silenced)
-    {6, 0.f, -8.4f, -22.f, 52.f},       // DD44 Dostovei
+    {4, 0.f, -7.8f, -24.f, 52.f},       // PP7
+    {5, 0.f, -7.8f, -24.f, 52.f},       // PP7 (silenced)
+    {6, 0.f, -9.2f, -22.f, 52.f},       // DD44 Dostovei
     {7, 0.f, -10.6f, -24.f, 40.f},      // Klobb
     {8, -0.6f, -8.4f, -18.f, 0.f},      // KF7 Soviet
     {9, 0.f, -11.1f, -28.f, 40.f},      // ZMG
-    {10, 0.f, -12.9f, -28.f, 40.f},     // D5K Deutsche
-    {11, 0.f, -12.9f, -28.f, 40.f},     // D5K (silenced)
+    {10, 0.f, -13.1f, -28.f, 40.f},     // D5K Deutsche
+    {11, 0.f, -13.1f, -28.f, 40.f},     // D5K (silenced)
     {12, 0.f, -10.6f, -26.f, 40.f},     // Phantom
     {13, 0.f, -15.9f, -26.f, 0.f},      // US AR33
     {14, 0.f, -18.8f, -32.f, 40.f},     // RC-P90
-    {15, 0.f, -8.9f, -19.f, 46.f},      // Shotgun
+    {15, 0.f, -9.2f, -19.f, 46.f},      // Shotgun
     {16, -1.5f, -14.8f, -19.f, 46.f},   // Automatic Shotgun
-    {18, 0.f, -9.3f, -26.f, 52.f},      // Cougar Magnum
-    {19, 0.f, -7.7f, -24.f, 52.f},      // Golden Gun
-    {20, 0.f, -7.4f, -24.f, 52.f},      // Silver PP7
+    {18, 0.f, -11.3f, -26.f, 52.f},     // Cougar Magnum
+    {19, 0.f, -8.4f, -24.f, 52.f},      // Golden Gun
+    {20, 0.f, -7.8f, -24.f, 52.f},      // Silver PP7
     {21, 0.f, -7.7f, -24.f, 52.f},      // Gold PP7
     {22, 0.f, -13.5f, -28.f, 46.f},     // Moonraker Laser
 };
