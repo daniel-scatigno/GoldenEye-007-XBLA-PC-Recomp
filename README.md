@@ -20,6 +20,20 @@ Free and open-source.
 
 </div>
 
+> [!NOTE]
+> This is a fork of **[GoldenEye 007 XBLA PC Recomp by CaiusCodes](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp)**, the source repository, where the project is developed. This fork adds a **Mods (Single player)** menu.
+>
+> The downloads, release notes, Ko-fi link and in-game updates are the source project's and don't include these mods. To play with them, [build this fork](docs/BUILDING.md).
+
+## Mods in This Fork
+
+All of them are in **Mods (Single player)** on the main menu, and start at the original game's behaviour.
+
+- **Ammo Pickups:** 0.5x, 1x, 2x or 3x the ammo from weapons, magazines and ammo boxes
+- **Guard Multiplier:** 1x, 2x or 3x the soldiers standing in a level from its start
+- **Real Aim:** aim with the gun's own sights in the middle of the screen, with zoom for every gun and slow walking while aiming
+- **Spawn Multiplier:** 1x, 2x or 3x the soldiers a mission sends in as you play
+
 ## New in 0.9.9
 
 - **Co-op missions (Experimental):** play the solo missions with up to four players, each on their own screen
@@ -145,6 +159,7 @@ Try [Troubleshooting](docs/troubleshooting.md) first. If that doesn't fix it, [r
 
 ## Credits
 
+- [GoldenEye 007 XBLA PC Recomp](https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp) by CaiusCodes: the source project this fork is based on
 - [GoldenEye Recomp](https://github.com/SunJaycy/GoldenEye-Recomp) by SunJaycy: the original recompilation
 - [GoldenEye Recomp Watch Music Fix](https://github.com/mrfox-1/GoldenEye-Recomp-Watch-Music-Fix) by mrfox-1 and contributors: community fixes
 - BeanTools Community Edition: original XBLA fixes
