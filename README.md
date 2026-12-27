@@ -51,6 +51,8 @@ All of them are in **Mods (Single player)** on the main menu, and start at the o
 - Switch between the original N64 look and the remaster at any time
 - Widescreen and ultrawide (16:9, 21:9 and 32:9) as well as 4:3, up to 4K
 - **Ambient shadows:** soft shading in corners, under objects and around characters, with the remastered graphics
+- **Sun shadows:** guards, props, trees and railings cast real shadows, from the sun outdoors and from above indoors
+- **Bloom:** a soft glow around lamps, fire, explosions and bright skies
 - Sharper picture options: higher render resolution, anti-aliasing, texture filtering and colour adjustments
 - 60 FPS, with optional higher frame rates up to 240 or Unlimited (Experimental)
 

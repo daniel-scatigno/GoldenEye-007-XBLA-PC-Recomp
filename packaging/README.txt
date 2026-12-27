@@ -145,6 +145,11 @@ Help & Options on the main menu holds the PC settings:
                      To turn them off, put ge_ambient_shadows = false in
                      ge.toml; ge_ambient_shadows_strength (0 to 3, 1 by
                      default) sets how dark they are.
+                     In the same way: ge_sun_shadows (shadows of guards,
+                     objects, trees and railings) with
+                     ge_sun_shadows_strength (0 to 2), and ge_bloom (a
+                     glow around bright lights) with ge_bloom_strength
+                     (0 to 3).
   Audio Settings     music volume and sound effects volume, Speakers
                      (Surround, Stereo or Mono), Bass in Stereo (adds the
                      bass channel to stereo and mono sound) and Mute When

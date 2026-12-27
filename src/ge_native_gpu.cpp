@@ -191,6 +191,15 @@ REXCVAR_DEFINE_BOOL(ge_ambient_shadows, true, "Video",
 REXCVAR_DEFINE_DOUBLE(ge_ambient_shadows_strength, 1.0, "Video", "Ambient shadows: how dark (1 = normal)")
     .range(0.0, 3.0);
 REXCVAR_DEFINE_BOOL(gpu_native_ao_show, false, "GPU", "Native renderer test: show only the ambient shadows");
+REXCVAR_DEFINE_BOOL(ge_sun_shadows, true, "Video",
+                    "Native renderer: guards, props, trees and vehicles cast shadows, from the sun outdoors and from "
+                    "above indoors. Not with the original graphics");
+REXCVAR_DEFINE_DOUBLE(ge_sun_shadows_strength, 1.0, "Video", "Sun shadows: how dark (1 = normal)").range(0.0, 2.0);
+REXCVAR_DEFINE_BOOL(gpu_native_sun_show, false, "GPU", "Native renderer test: show only the sun shadows");
+REXCVAR_DEFINE_BOOL(ge_bloom, true, "Video",
+                    "Native renderer: a soft glow around bright lights, windows, fire and explosions. Not with the "
+                    "original graphics");
+REXCVAR_DEFINE_DOUBLE(ge_bloom_strength, 1.0, "Video", "Bloom: how strong the glow is (1 = normal)").range(0.0, 3.0);
 REXCVAR_DEFINE_BOOL(gpu_native_warm_modes, true, "GPU",
                     "Native renderer: draw two hidden frames in the other graphics mode as a level starts, so the "
                     "first switch (F / RB) doesn't stutter");
@@ -454,6 +463,7 @@ struct HostShader {
   uint32_t cb_bytes = 4096;                     // constant-buffer bytes the shader reads (<hash>.cbsize)
   uint64_t regs[4] = {~0ull, ~0ull, ~0ull, ~0ull};  // vertex shaders: the float registers its constant table declares
   uint16_t skin = 0, skin_n = 0;                // its matrices (c_skinning): first register, registers (3 a matrix)
+  int16_t view_reg = -1, proj_reg = -1, clip_reg = -1, zadjust_reg = -1;  // c_modelview, c_projection, c_modelviewprojection, c_zadjust
   std::unordered_map<uint16_t, uint32_t> strides;  // fetch slot -> stride in bytes
   uint64_t hash = 0;
   bool missing = false;
@@ -691,6 +701,7 @@ struct Native {
   std::unordered_map<uint64_t, uint32_t> sampler_slots;        // filter/clamp/mip key -> sampler slot
   // Decoded vertex data kept on the GPU between frames (see cached_vertices).
   struct VertexCacheEntry {
+    float middle[3] = {}, radius = -1;  // a sphere round its positions (-1: not known)
     GpuAlloc buffer;
     uint64_t capacity = 0, content = 0, last_frame = 0;
     uint32_t misses = 0;  // content changes seen: past a few, decoded into the ring every time
@@ -1249,6 +1260,9 @@ uint32_t g_textures[32];                                   // guest texture per 
 std::atomic<uint32_t> g_clear_color{0xFF000000u};
 uint32_t g_spec_bits = 2;
 uint32_t g_vs_cb_bytes = 4096, g_ps_cb_bytes = 3584;  // what the current draw's shaders read  // shared c17.y: bit 0 R11G11B10 normals, bit 1 alpha test
+// The current draw's shared constants (c0-c31 of the block) and its pixel constants' place, as set_common_state set them.
+alignas(16) uint32_t g_shared_now[128];
+uint64_t g_ps_const_now = 0;
 uint32_t g_up_prim = 0, g_up_count = 0, g_up_stride = 0, g_up_data = 0;  // Begin/EndVertices
 
 std::wstring exe_dir() {
@@ -2655,6 +2669,23 @@ bool declared_float_regs(const std::vector<uint8_t>& blob, uint64_t (&mask)[4], 
   return true;
 }
 
+// The first register of a shader's constant of that name, -1: it has none (same table as above).
+int16_t constant_register(const std::vector<uint8_t>& blob, std::string_view name) {
+  auto be32 = [&](size_t o) { return __builtin_bswap32(*reinterpret_cast<const uint32_t*>(&blob[o])); };
+  if (blob.size() < 36) return -1;
+  const size_t table = size_t(be32(16)) + 4;
+  if (table + 28 > blob.size()) return -1;
+  const uint32_t count = be32(table + 12), info = be32(table + 16);
+  if (count > 1024 || table + size_t(info) + size_t(count) * 20 > blob.size()) return -1;
+  for (uint32_t i = 0; i < count; ++i) {
+    const size_t c = table + info + size_t(i) * 20, at = table + size_t(be32(c));
+    if ((blob[c + 4] << 8 | blob[c + 5]) != 2 || at + name.size() >= blob.size()) continue;
+    if (std::memcmp(&blob[at], name.data(), name.size()) == 0 && blob[at + name.size()] == 0)
+      return int16_t(blob[c + 6] << 8 | blob[c + 7]);
+  }
+  return -1;
+}
+
 // Vertex shaders registered with XGRegisterVertexShader carry their own vertex
 // fetch: each vertex element (usage, index, microcode address) points at a
 // vfetch instruction giving the fetch constant slot, offset, stride and format
@@ -2890,6 +2921,10 @@ RenderShader* host_shader(uint32_t object, bool vertex) {
     parse_vertex_inputs(blob, hs);
     hs.container = blob;
     declared_float_regs(blob, hs.regs, hs.skin, hs.skin_n);
+    hs.view_reg = constant_register(blob, "c_modelview");
+    hs.proj_reg = constant_register(blob, "c_projection");
+    hs.clip_reg = constant_register(blob, "c_modelviewprojection");
+    hs.zadjust_reg = constant_register(blob, "c_zadjust");
   }
   // From the cache (native_shaders); a shader not there yet is translated now
   // (usually already started when the game created it, see request_translation)
@@ -3719,6 +3754,8 @@ bool hash_bytes_seh(uint32_t addr, uint32_t bytes, uint64_t* out);
 void copy_pending_depth(uint32_t dest, ResolvedTexture& r);
 void depth_will_change();
 void ao_reset();
+void scene_effects_reset();
+void casters_clear();
 
 uint32_t texture_slot(uint32_t tex, bool may_commit = false) {
   if (!tex) return 0;
@@ -4366,7 +4403,7 @@ void begin_frame() {
     g.depth_view.reset();
     g.stencil_view.reset();
     g.depth_pass_failed = false;
-    ao_reset();
+    scene_effects_reset();
     REXKRNL_INFO("GENATIVE anti-aliasing: {}x MSAA", uint32_t(want));
     prebuild_scan();  // the scene's pipelines again, for the new sample count
   }
@@ -4422,6 +4459,7 @@ void begin_frame() {
   g.prof_labels.clear();
   if (g.prof_active) { g.cmd->writeTimestamp(g.prof_pool.get(), 0); g.prof_labels.push_back("start"); }
   g.recording = true;
+  casters_clear();
   g.draws = g.skipped = 0;
   std::memset(g.skip_reason, 0, sizeof(g.skip_reason));
 }
@@ -4543,6 +4581,8 @@ void set_common_state(uint32_t dev) {
   if (!vte) { pos[0] = 2.0f / kGuestW; pos[1] = -2.0f / kGuestH; pos[2] = -1.0f + pos[2]; pos[3] = 1.0f + pos[3]; }
   std::memcpy(&sh[72], pos, sizeof(pos));
   std::memcpy(cbase + shared, sh, sizeof(sh));
+  std::memcpy(g_shared_now, sh, sizeof(sh));
+  g_ps_const_now = ps;
   if (g_vulkan) {
     const uint64_t at = g.const_gpu[g.slot]->getDeviceAddress();
     const uint64_t addrs[3] = {at + vs, at + ps, at + shared};
@@ -5213,6 +5253,133 @@ void ao_note_draw(uint32_t dev) {
   v.camera = true;
 }
 
+// Towards the sun, by level (0x82423E00). Outdoors along the way each level's painted light leans, low
+// enough to throw a shadow; anywhere else the light is taken to come from the ceiling.
+struct Sun {
+  float x, y, z;
+  float reach;        // how far behind a guard or prop its shadow goes
+  float level_reach;  // the same for the level's own parts; 0: they cast none (indoors)
+  float level_top;    // and those higher above the camera than this are left out (cliffs, roofs)
+};
+Sun stage_sun(uint32_t stage) {
+  switch (stage) {
+    case 33: return {0.35f, 0.75f, 0.60f, 900, 260, 450};    // Dam
+    case 35: return {0.65f, 0.72f, 0.25f, 900, 260, 450};    // Runway
+    case 36: case 43: return {0.55f, 0.70f, -0.40f, 1100, 260, 450};  // Surface 1, 2
+    case 26: return {0.45f, 0.85f, 0.20f, 700, 260, 450};    // Frigate
+    case 22: return {0.45f, 0.70f, -0.55f, 700, 260, 450};   // Statue
+    case 29: return {-0.50f, 0.75f, 0.40f, 700, 260, 450};   // Streets
+    case 30: return {0.45f, 0.75f, 0.40f, 700, 260, 450};    // Depot
+    case 37: return {-0.30f, 0.85f, -0.40f, 700, 1500, 900};  // Jungle
+    case 41: return {0.35f, 0.85f, -0.40f, 700, 260, 450};   // Cradle
+    default: return {0.22f, 0.95f, 0.16f, 260, 0, 0};
+  }
+}
+
+// Sun shadows: what was drawn into the scene since the last depth clear, to be drawn once more from
+// the sun (sun_shadows, below).
+struct ShadowCaster {
+  PipeRecipe recipe;                       // its own: depth only
+  RenderShader *vs = nullptr, *ps = nullptr;  // ps: only what is cut out by its texture's alpha (leaves, fences)
+  RenderVertexBufferView vertices;
+  RenderIndexBufferView indices;
+  uint32_t stride = 0, count = 0;
+  int16_t view_reg = -1, proj_reg = -1, clip_reg = -1, zadjust_reg = -1;
+  uint16_t skin = 0, skin_n = 0;
+  uint64_t regs[4];
+  uint32_t tex0 = 0;
+  bool level = false;                      // part of the level: into its own map, outdoors only
+  float at[3], radius = 0;                 // a sphere round it, view space
+  std::vector<float> c;                    // vertex constants
+  uint64_t ps_consts = 0;
+  uint32_t shared[128];
+};
+std::vector<ShadowCaster> g_casters;
+void casters_clear() { g_casters.clear(); }
+
+// The game's camera, from the current player: +224 the view matrix (by columns, translation last),
+// +288 its inverse: the camera's right, up and back in the world, then its place.
+constexpr uint32_t kCurrentPlayer = 0x82F1FAACu, kPlayerView = 224, kPlayerCamera = 288;
+struct GameCamera { float axis[3][3], pos[3]; };
+bool game_camera(GameCamera& cam) {
+  const uint32_t player = g32(kCurrentPlayer);
+  if (!player || !readable_seh(player + kPlayerCamera, player + kPlayerCamera + 60)) return false;
+  auto f = [&](int i) { return std::bit_cast<float>(g32(player + kPlayerCamera + i * 4)); };
+  for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 3; ++k) cam.axis[i][k] = f(i * 4 + k);
+    cam.pos[i] = f(12 + i);
+    const float* a = cam.axis[i];
+    const float len = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+    if (!(len > 0.98f && len < 1.02f) || !(std::fabs(cam.pos[i]) < 1e6f)) return false;
+  }
+  return true;
+}
+
+void shadow_note_draw(uint32_t dev, const HostShader& vsh, RenderShader* vs, RenderShader* ps, const std::vector<Element>& els,
+                      RenderPrimitiveTopology topo, const RenderVertexBufferView& vertices, uint32_t stride,
+                      const RenderIndexBufferView& indices, uint32_t count, const float* middle, float radius) {
+  if (topo != RenderPrimitiveTopology::TRIANGLE_LIST || g_casters.size() >= 1024) return;
+  const bool moving = vsh.clip_reg >= 0 && vsh.view_reg >= 0;
+  if (!moving && !(vsh.proj_reg >= 0 && (vsh.skin_n || vsh.view_reg >= 0))) return;
+  const uint32_t bytes = std::max<uint32_t>(16, std::min<uint32_t>(g_vs_cb_bytes, 4096));
+  auto c = [&](int reg, int k) { return std::bit_cast<float>(g32(dev + kDevVsConsts + (reg * 4 + k) * 4)); };
+  const int m = vsh.skin_n ? vsh.skin : vsh.view_reg;
+  if ((m + 3) * 16 > int(bytes)) return;
+  ShadowCaster d;
+  for (int i = 0; i < 3; ++i) {
+    d.at[i] = c(m + i, 3);
+    if (!(std::fabs(d.at[i]) < 1e6f)) return;
+  }
+  if (!vsh.skin_n) {
+    // The level itself has the game's view matrix (times one scale).
+    const uint32_t player = g32(kCurrentPlayer);
+    if (!player || !readable_seh(player + kPlayerView, player + kPlayerView + 60)) return;
+    float off = 0;
+    for (int i = 0; i < 3; ++i) {
+      const float t = std::bit_cast<float>(g32(player + kPlayerView + (12 + i) * 4));
+      off = std::max(off, std::fabs(t - d.at[i]) / (1.0f + 1e-3f * std::fabs(t)));
+    }
+    d.level = off < 0.05f;
+    if (d.level && !stage_sun(g32(0x82423E00u)).level_reach) return;
+    float scale = 0;
+    for (int i = 0; i < 3; ++i) scale = std::max(scale, std::sqrt(c(m + i, 0) * c(m + i, 0) + c(m + i, 1) * c(m + i, 1) + c(m + i, 2) * c(m + i, 2)));
+    if (radius >= 0 && middle) {
+      for (int i = 0; i < 3; ++i) d.at[i] += c(m + i, 0) * middle[0] + c(m + i, 1) * middle[1] + c(m + i, 2) * middle[2];
+      d.radius = radius * scale;
+    } else {
+      d.radius = 1e6f;
+    }
+  } else {
+    d.radius = 400.0f;  // (a character or vehicle: its first matrix is in its middle)
+  }
+  const bool cut_out = g_draw_state.alpha_test || g_draw_state.alpha_to_mask;
+  DrawState st{};
+  st.z_enable = st.z_write = true;
+  st.z_func = 3;  // less or equal
+  d.recipe = make_recipe(vsh.hash, 0, els, topo, true, st);
+  if (cut_out) d.recipe.ps = 1;  // (told apart below by its shader)
+  d.vs = vs;
+  d.ps = cut_out ? ps : nullptr;
+  d.vertices = vertices;
+  d.indices = indices;
+  d.stride = stride;
+  d.count = count;
+  d.view_reg = vsh.view_reg; d.proj_reg = vsh.proj_reg; d.clip_reg = vsh.clip_reg; d.zadjust_reg = vsh.zadjust_reg;
+  d.skin = vsh.skin; d.skin_n = vsh.skin_n;
+  std::memcpy(d.regs, vsh.regs, sizeof(d.regs));
+  d.tex0 = g_textures[0];
+  d.c.resize(bytes / 4);
+  for (uint32_t i = 0; i < bytes / 4; ++i) d.c[i] = std::bit_cast<float>(g32(dev + kDevVsConsts + i * 4));
+  d.ps_consts = g_ps_const_now;
+  std::memcpy(d.shared, g_shared_now, sizeof(d.shared));
+  float threshold;
+  std::memcpy(&threshold, &d.shared[68], 4);
+  if (cut_out && threshold <= 0.0f) { threshold = 0.5f; std::memcpy(&d.shared[68], &threshold, 4); }
+  const float plain[4] = {1, 1, 0, 0};
+  std::memcpy(&d.shared[72], plain, sizeof(plain));
+  g_casters.push_back(std::move(d));
+}
+
 void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* indices,
                  int32_t base_vertex, uint32_t first, uint32_t up_data, uint32_t up_stride,
                  bool restart_16 = true, uint32_t idx_addr = 0, bool idx_wide = false) {
@@ -5441,6 +5608,21 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
     ++g.skipped; ++g.skip_reason[4];
     return;
   }
+  if (entry && !hit) {
+    entry->radius = -1;
+    for (size_t e = 0; e < els.size(); ++e) {
+      if (els[e].usage != 0 || els[e].index != 0 || hfmts[e].kind != HostKind::kF32 || hfmts[e].size < 12) continue;
+      float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+      for (uint32_t v = 0; v < vcount; ++v) {
+        const float* f = reinterpret_cast<const float*>(g.upload_ptr + voff + uint64_t(v) * host_stride + hoffsets[e]);
+        for (int k = 0; k < 3; ++k) { low[k] = std::min(low[k], f[k]); high[k] = std::max(high[k], f[k]); }
+      }
+      float d2 = 0;
+      for (int k = 0; k < 3; ++k) { entry->middle[k] = (low[k] + high[k]) * 0.5f; d2 += (high[k] - low[k]) * (high[k] - low[k]) * 0.25f; }
+      if (d2 < 1e18f) entry->radius = std::sqrt(d2);
+      break;
+    }
+  }
   if (hit) {
     vref = RenderBufferReference(entry->buffer.buffer, entry->buffer.offset);
   } else if (entry && (!entry->buffer || entry->misses < 4)) {
@@ -5634,6 +5816,9 @@ void native_draw(uint32_t dev, uint32_t prim, uint32_t count, const uint32_t* in
   RenderIndexBufferView ib(iref, icount * (narrow ? 2 : 4), narrow ? RenderFormat::R16_UINT : RenderFormat::R32_UINT);
   g.cmd->setIndexBuffer(&ib);
   g.cmd->drawIndexedInstanced(icount, 1, 0, 0, 0);
+  if (g.bound_scene && g_draw_state.z_enable && g_draw_state.z_write && !g_draw_state.blend && !up_data && g_ao_view.camera &&
+      g_depth_copy && REXCVAR_GET(ge_sun_shadows))
+    shadow_note_draw(dev, vsh, vs, ps, els, topo, views[0], host_stride, ib, icount, entry ? entry->middle : nullptr, entry ? entry->radius : -1.0f);
   if (g.prof_active)
     prof_mark(fmt::format("draw#{} prim {} idx {} verts {} vs {:016X} ps {:016X} blend {}", g.draws, prim, icount, vcount,
                           g.shaders[vs_obj].hash, g.shaders[g32(dev + kDevPixelShader)].hash, g_draw_state.blend));
@@ -7464,6 +7649,7 @@ void flush_mid_frame() {
   g.upload_used = 0;
   g.const_used = 0;
   g.const_dedup.clear();
+  g_casters.clear();  // (their constants were in the part just submitted)
   g.cmd->begin();
   g_rec.bad = true;  // (Frame Smoothing: the first part is gone; this frame isn't replayed)
   g.layout_bound = false;
@@ -7892,19 +8078,637 @@ bool ao_ensure() {
   return true;
 }
 
+// One of the three compute passes; its output is left for reading.
+void ao_pass(int i, const AoConsts& c) {
+  AoPass& ao = g_ao;
+  RenderTexture* out[3] = {ao.dist.get(), ao.raw.get(), ao.smooth.get()};
+  if (i == 0)  // (read by no pass before it is written, but bound to them)
+    g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(ao.raw.get(), RenderTextureLayout::SHADER_READ));
+  g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(out[i], RenderTextureLayout::GENERAL));
+  g.cmd->setPipeline(ao.pipes[i].get());
+  g.cmd->setComputePushConstants(0, &c, 0, sizeof(c));
+  g.cmd->setComputeDescriptorSet(ao.sets[i].get(), 0);
+  g.cmd->dispatch((uint32_t(c.vp[2]) + 7) / 8, (uint32_t(c.vp[3]) + 7) / 8, 1);
+  g.cmd->barriers(RenderBarrierStage::COMPUTE | RenderBarrierStage::GRAPHICS, RenderTextureBarrier(out[i], RenderTextureLayout::SHADER_READ));
+}
+
+// The scene again, and only this view of it, for an effect's full-screen triangle.
+void effect_view(const float (&vp)[4]) {
+  g.bound_fb = nullptr;
+  bind_target();
+  const RenderViewport viewport(vp[0], vp[1], vp[2], vp[3]);
+  const RenderRect scissor(int32_t(vp[0]), int32_t(vp[1]), int32_t(vp[0] + vp[2]), int32_t(vp[1] + vp[3]));
+  g.cmd->setViewports(&viewport, 1);
+  g.cmd->setScissors(&scissor, 1);
+}
+
+void ambient_shadows(AoConsts c) {
+  c.radius = 70.0f;
+  c.strength = 3.2f * float(REXCVAR_GET(ge_ambient_shadows_strength));
+  c.fade_from = 2000.0f;
+  c.fade_to = 4000.0f;
+  AoPass& ao = g_ao;
+  g.cmd->barriers(RenderBarrierStage::COMPUTE, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::SHADER_READ),
+                                                RenderTextureBarrier(ao.raw.get(), RenderTextureLayout::SHADER_READ)});
+  g.cmd->setComputePipelineLayout(ao.layout.get());
+  for (int i = 1; i < 3; ++i) ao_pass(i, c);
+  effect_view(c.vp);
+  g.cmd->setGraphicsPipelineLayout(ao.draw_layout.get());
+  g.cmd->setGraphicsDescriptorSet(ao.draw_set.get(), 0);
+  g.cmd->setPipeline(ao.draw_pipe.get());
+  g.cmd->drawInstanced(3, 1, 0, 0);
+  prof_mark("ambient shadows");
+}
+
+// --- Sun shadows (ge_sun_shadows) --------------------------------------------
+//
+// The game has no light of its own to cast shadows: every level's is painted
+// on. So everything that isn't the level (guards, props, trees, vehicles:
+// ShadowCaster) is drawn once more, depth only, from a sun per level into two
+// maps - near the camera, and wide - and the shadow is multiplied onto the
+// finished picture where the scene's depth lies behind something in them.
+// Outdoors the level goes into a third, and its shadow mostly only a short
+// way: railings, fences and the foot of a wall, not a roof over the room below.
+//
+// The game's vertex shaders end with view position x projection, so the map is
+// drawn with their own constants, the projection swapped for "view position to
+// map" (the camera's place in the world is the game's). A shadow reaches only
+// so far behind what casts it: the map can't see ceilings and floors, and one
+// from a room above would fall on this one's floor.
+//
+// All of it is drawn with the game's binding layout and vertex-constant slot,
+// and noted for Frame Rate like the game's own draws, so the in-between
+// pictures blend the maps and where they are looked up along with the rest.
+constexpr uint32_t kShadowSize = 2048;                      // a map's side; three side by side
+constexpr float kShadowHalf[3] = {600.0f, 2400.0f, 1200.0f};  // half the ground each covers, world units: near, wide, level
+constexpr float kShadowDepth = 4000.0f;                     // half the depth, towards and away from the sun
+constexpr char kSunShader[] = R"(
+#ifdef __spirv__
+struct Addresses { uint64_t vs_block, ps_block, shared_block; };
+[[vk::push_constant]] ConstantBuffer<Addresses> at;
+#define K(i) vk::RawBufferLoad<float4>(at.vs_block + (i) * 16, 0x10)
+#else
+cbuffer Constants : register(b0, space4) { float4 k[10]; };
+#define K(i) k[i]
+#endif
+// K0 viewport   K1 projection scale x, y, strength, reach   K2 slots: distance, map; fade from, to
+// K3-K5 view position -> light space (x, y across, z towards the sun)
+// K6, K7 each map's middle x, y, half size   K8 middle z, half depth, texels across a map, the level's reach
+// K9 the level's map, and its middle z
+Texture2D<float4> heap[] : register(t0, space0);
+
+// How much of the sun map m's casters keep from q (light space; qn: the surface's direction there).
+float lookup(Texture2D<float4> map, int m, float4 mid, float3 q, float3 qn, float reach, out bool inside) {
+  const float4 depth = K(8);
+  const float texel = 2.0 * mid.z / depth.z;
+  q += qn * (1.0 + texel);  // off the surface, so it doesn't shade itself
+  const float2 c = (q.xy - mid.xy) / mid.z;
+  const float edge = max(abs(c.x), abs(c.y));
+  inside = edge < 0.97;
+  if (edge >= 1.0) return 0.0;
+  const float z = 0.5 - (q.z - (m == 2 ? mid.w : depth.x)) / (2.0 * depth.y);  // 0 nearest the sun
+  const float2 t = (c * float2(0.5, -0.5) + 0.5) * depth.z - 0.5;
+  const int2 base = int2(floor(t));
+  const float2 f = t - base;
+  // 4x4 texels, the outer ones weighted by where between texels this is
+  float sum = 0.0;
+  for (int y = -1; y <= 2; ++y)
+    for (int x = -1; x <= 2; ++x) {
+      const float k = (x == -1 ? 1.0 - f.x : x == 2 ? f.x : 1.0) * (y == -1 ? 1.0 - f.y : y == 2 ? f.y : 1.0);
+      const int2 s = clamp(base + int2(x, y), 0, int(depth.z) - 1) + int2(m * int(depth.z), 0);
+      const float front = map.Load(int3(s, 0)).x;
+      const float behind = front < 1.0 ? (z - front) * 2.0 * depth.y : 0.0;
+      // (Softly from close up: a cap or a chin would blacken a face.)
+      sum += k * smoothstep(1.0 + texel, 14.0 + texel, behind) * saturate((reach - behind) / (reach * 0.5));
+    }
+  return sum / 9.0 * (m == 0 ? 1.0 : saturate((1.0 - edge) * 8.0));
+}
+
+float4 main(float4 sv : SV_Position) : SV_Target0 {
+  const float4 vp = K(0), proj = K(1), slots = K(2);
+  Texture2D<float4> dist = heap[uint(slots.x + 0.5)];
+  Texture2D<float4> map = heap[uint(slots.y + 0.5)];
+  const int2 p = int2(sv.xy), lo = int2(vp.xy), hi = lo + int2(vp.zw) - 1;
+#define W(q) dist.Load(int3(q, 0)).x
+#define VIEW(q, w) float3(((float2(q) + 0.5 - vp.xy) / vp.zw * 2.0 - 1.0) * float2(1, -1) * (w) / proj.xy, -(w))
+  const float w = W(p);
+  if (w >= slots.w) return 1.0;
+  const float3 o = VIEW(p, w);
+  const int2 xl = int2(max(p.x - 1, lo.x), p.y), xr = int2(min(p.x + 1, hi.x), p.y);
+  const int2 yu = int2(p.x, max(p.y - 1, lo.y)), yd = int2(p.x, min(p.y + 1, hi.y));
+  const float l = W(xl), r = W(xr), u = W(yu), d = W(yd);
+  const float3 dx = p.x == hi.x || (p.x > lo.x && abs(l - w) < abs(r - w)) ? o - VIEW(xl, l) : VIEW(xr, r) - o;
+  const float3 dy = p.y == hi.y || (p.y > lo.y && abs(u - w) < abs(d - w)) ? o - VIEW(yu, u) : VIEW(yd, d) - o;
+  float3 n = normalize(cross(dx, dy));
+  if (dot(n, o) > 0.0) n = -n;
+  const float4 rows[3] = {K(3), K(4), K(5)};
+  const float facing = smoothstep(0.02, 0.3, dot(n, normalize(rows[2].xyz)));
+  if (facing <= 0.0) return 1.0;  // turned away from the sun: its painted shading has that already
+
+  const float3 q = float3(dot(rows[0], float4(o, 1.0)), dot(rows[1], float4(o, 1.0)), dot(rows[2], float4(o, 1.0)));
+  const float3 qn = float3(dot(rows[0].xyz, n), dot(rows[1].xyz, n), dot(rows[2].xyz, n));
+  bool near_map;
+  float shadow = lookup(map, 0, K(6), q, qn, proj.w, near_map);
+  bool used;
+  if (!near_map) shadow = lookup(map, 1, K(7), q, qn, proj.w, used);
+  if (K(8).w > 0.0) shadow = max(shadow, lookup(map, 2, K(9), q, qn, K(8).w, used));
+  shadow *= facing * proj.z * saturate((slots.w - w) / (slots.w - slots.z));
+  return float4(lerp(float3(1, 1, 1), float3(0.34, 0.37, 0.44), shadow), 1.0);
+}
+)";
+
+struct SunPass {
+  bool failed = false, show = false;
+  std::unique_ptr<RenderShader> vs, ps;
+  std::unique_ptr<RenderPipeline> draw_pipe;
+  std::unique_ptr<RenderTexture> map;
+  std::unique_ptr<RenderTextureView> map_view;
+  std::unique_ptr<RenderFramebuffer> fb;
+  uint32_t map_slot = 0, dist_slot = 0;
+  const RenderTexture* dist = nullptr;  // what dist_slot holds
+  std::unordered_map<uint64_t, std::unique_ptr<RenderPipeline>> pipes;
+} g_sun;
+
+std::unique_ptr<RenderShader> effect_shader(const char* what, const std::string& source, const wchar_t* profile) {
+  std::vector<uint8_t> code;
+  std::string errors;
+  if (ge::native_shaders::CompileDxil(source, profile, code, errors))
+    return g.device->createShader(code.data(), code.size(), "main", g_vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL);
+  REXKRNL_WARN("GENATIVE {} shader: {}", what, errors.substr(0, 400));
+  return nullptr;
+}
+
+bool sun_ensure() {
+  SunPass& s = g_sun;
+  if (s.failed) return false;
+  if (!s.map) {
+    s.failed = true;  // until it is up
+    s.vs = effect_shader("sun shadows", kAoVertexShader, L"vs_6_0");
+    s.ps = effect_shader("sun shadows", kSunShader, L"ps_6_0");
+    if (!s.vs || !s.ps) return false;
+    s.map_slot = alloc_texture_slot();
+    s.dist_slot = alloc_texture_slot();
+    if (!s.map_slot || !s.dist_slot) return false;
+    s.map = g.device->createTexture(RenderTextureDesc::DepthTarget(kShadowSize * 3, kShadowSize, kDepthFormat));
+    if (!s.map) return false;
+    s.map_view = s.map->createTextureView(RenderTextureViewDesc::Texture2D(kDepthFormat));
+    s.fb = g.device->createFramebuffer(RenderFramebufferDesc(nullptr, 0, s.map.get()));
+    g.textures->setTexture(s.map_slot, s.map.get(), RenderTextureLayout::SHADER_READ, s.map_view.get());
+    s.failed = false;
+  }
+  if (!s.draw_pipe || s.show != REXCVAR_GET(gpu_native_sun_show)) {
+    s.failed = true;
+    s.show = REXCVAR_GET(gpu_native_sun_show);
+    RenderGraphicsPipelineDesc d;
+    d.pipelineLayout = g.layout.get();
+    d.vertexShader = s.vs.get();
+    d.pixelShader = s.ps.get();
+    d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+    d.cullMode = RenderCullMode::NONE;
+    d.multisampling = g.msaa;
+    d.renderTargetFormat[0] = kSceneFormat;
+    d.renderTargetCount = 1;
+    d.depthTargetFormat = kDepthFormat;
+    RenderBlendDesc blend = RenderBlendDesc::Copy();  // picture x shadow, its alpha untouched
+    blend.blendEnabled = !s.show;
+    blend.srcBlend = RenderBlend::ZERO;
+    blend.dstBlend = RenderBlend::SRC_COLOR;
+    blend.srcBlendAlpha = RenderBlend::ZERO;
+    blend.dstBlendAlpha = RenderBlend::ONE;
+    d.renderTargetBlend[0] = blend;
+    s.draw_pipe = g.device->createGraphicsPipeline(d);
+    if (!pipeline_valid(s.draw_pipe.get())) { s.draw_pipe.reset(); return false; }
+    s.failed = false;
+  }
+  if (s.dist != g_ao.dist.get()) {
+    s.dist = g_ao.dist.get();
+    g.textures->setTexture(s.dist_slot, s.dist, RenderTextureLayout::SHADER_READ);
+  }
+  return true;
+}
+
+// Sets a draw's three constant buffers: `c` as the vertex block (blended by Frame Rate when `note` is
+// given: it says what the draw is), the pixel block and `shared` as they are. False: no room.
+bool effect_constants(const float* c, uint32_t bytes, uint64_t ps, uint64_t shared, InterpDraw* note) {
+  const uint64_t vs = const_alloc(bytes);
+  if (vs == UINT64_MAX) return false;
+  std::memcpy(g.const_ptr + g.slot * kSlotConsts + vs, c, bytes);
+  if (g_interp.on && note) {
+    note->bytes = bytes;
+    note->c.assign(c, c + bytes / 4);
+    g_interp.next = std::move(*note);
+    g_interp.next_pending = true;
+  }
+  if (g_vulkan) {
+    const uint64_t at = g.const_gpu[g.slot]->getDeviceAddress();
+    const uint64_t addrs[3] = {at + vs, at + ps, at + shared};
+    g.cmd->setGraphicsPushConstants(0, addrs, 0, sizeof(addrs));
+  } else {
+    g.cmd->setGraphicsRootDescriptor(RenderBufferReference(g.const_gpu[g.slot].get(), vs), 0);
+    g.cmd->setGraphicsRootDescriptor(RenderBufferReference(g.const_gpu[g.slot].get(), ps), 1);
+    g.cmd->setGraphicsRootDescriptor(RenderBufferReference(g.const_gpu[g.slot].get(), shared), 2);
+  }
+  g_interp.next_pending = false;
+  return true;
+}
+
+void game_layout() {
+  g.cmd->setGraphicsPipelineLayout(g.layout.get());
+  g.cmd->setGraphicsDescriptorSet(g.textures.get(), 0);
+  g.cmd->setGraphicsDescriptorSet(g.volumes.get(), 1);
+  g.cmd->setGraphicsDescriptorSet(g.textures.get(), 2);
+  g.cmd->setGraphicsDescriptorSet(g.samplers.get(), 3);
+}
+
+// A caster's pipeline. A new one takes the driver a few ms: one a frame, the others' shadows come a frame later.
+RenderPipeline* shadow_pipeline(const ShadowCaster& d, bool& made) {
+  uint64_t key = recipe_id(d.recipe);
+  if (d.ps) key = key * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<uintptr_t>(d.ps);
+  if (d.level) key = ~key;
+  if (const auto it = g_sun.pipes.find(key); it != g_sun.pipes.end()) return it->second.get();
+  if (made) return nullptr;
+  made = true;
+  PipeDescStorage storage;
+  RenderGraphicsPipelineDesc p = recipe_desc(d.recipe, d.vs, d.ps, RenderMultisampling(), storage);
+  p.cullMode = RenderCullMode::NONE;
+  p.renderTargetCount = 0;
+  p.depthClipEnabled = d.level;  // (the others are squashed onto the near end instead: they still cast)
+  auto pipe = g.device->createGraphicsPipeline(p);
+  if (!pipeline_valid(pipe.get())) {
+    REXKRNL_WARN("GENATIVE sun shadows: no pipeline for vertex shader {:016X}", d.recipe.vs);
+    pipe.reset();
+  }
+  return (g_sun.pipes[key] = std::move(pipe)).get();
+}
+
+void sun_shadows(const AoConsts& c) {
+  GameCamera cam;
+  if (g_casters.empty() || !game_camera(cam) || !sun_ensure()) return;
+  const Sun sun = stage_sun(g32(0x82423E00u));
+  // Light space: x and y across, z towards the sun, in world units about the world's origin.
+  auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+  float L[3][3];
+  const float len = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
+  L[2][0] = sun.x / len; L[2][1] = sun.y / len; L[2][2] = sun.z / len;
+  const float side = std::sqrt(L[2][0] * L[2][0] + L[2][2] * L[2][2]);
+  L[0][0] = L[2][2] / side; L[0][1] = 0; L[0][2] = -L[2][0] / side;
+  L[1][0] = L[2][1] * L[0][2]; L[1][1] = L[2][2] * L[0][0] - L[2][0] * L[0][2]; L[1][2] = -L[2][1] * L[0][0];
+  float rows[3][4];  // view position -> light space
+  for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 3; ++k) rows[i][k] = dot(L[i], cam.axis[k]);
+    rows[i][3] = dot(L[i], cam.pos);
+  }
+  float mid[3][4] = {};
+  for (int m = 0; m < 3; ++m) {
+    // Around a point ahead of the camera (its back is axis 2), moving by whole texels so edges don't crawl.
+    const float ahead = kShadowHalf[m] * 0.7f, texel = 2.0f * kShadowHalf[m] / kShadowSize;
+    const float p[3] = {cam.pos[0] - cam.axis[2][0] * ahead, cam.pos[1] - cam.axis[2][1] * ahead, cam.pos[2] - cam.axis[2][2] * ahead};
+    for (int i = 0; i < 2; ++i) mid[m][i] = std::round(dot(L[i], p) / texel) * texel;
+    mid[m][2] = kShadowHalf[m];
+  }
+  const float mid_z = std::round(rows[2][3] / 64.0f) * 64.0f;
+  mid[2][3] = mid_z + sun.level_top - kShadowDepth;  // (its near end, where it is cut off, that far above the camera)
+
+  // The maps.
+  uint8_t* cbase = g.const_ptr + g.slot * kSlotConsts;
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(g_sun.map.get(), RenderTextureLayout::DEPTH_WRITE));
+  g.cmd->setFramebuffer(g_sun.fb.get());
+  g.bound_fb = nullptr;
+  g.cmd->clearDepthStencil(true, true, 1.0f, 0);
+  game_layout();
+  bool made = false;
+  uint32_t drawn = 0;
+  std::unordered_map<uint64_t, uint64_t> shared_at;
+  std::vector<float> block;
+  const RenderPipeline* bound = nullptr;
+  for (int m = 0; m < (sun.level_reach > 0 ? 3 : 2); ++m) {
+    const RenderViewport viewport(float(m * kShadowSize), 0.0f, float(kShadowSize), float(kShadowSize));
+    const RenderRect scissor(m * kShadowSize, 0, (m + 1) * kShadowSize, kShadowSize);
+    g.cmd->setViewports(&viewport, 1);
+    g.cmd->setScissors(&scissor, 1);
+    // View position -> the map's clip space, by rows.
+    float clip[4][4] = {};
+    for (int k = 0; k < 4; ++k) {
+      clip[0][k] = (rows[0][k] - (k == 3 ? mid[m][0] : 0.0f)) / kShadowHalf[m];
+      clip[1][k] = (rows[1][k] - (k == 3 ? mid[m][1] : 0.0f)) / kShadowHalf[m];
+      clip[2][k] = -(rows[2][k] - (k == 3 ? (m == 2 ? mid[2][3] : mid_z) : 0.0f)) / (2.0f * kShadowDepth) + (k == 3 ? 0.5f : 0.0f);
+    }
+    clip[3][3] = 1.0f;
+    for (const ShadowCaster& d : g_casters) {
+      if (d.level != (m == 2)) continue;
+      const float x = dot(clip[0], d.at) + clip[0][3], y = dot(clip[1], d.at) + clip[1][3];
+      if (std::max(std::fabs(x), std::fabs(y)) > 1.0f + d.radius / kShadowHalf[m]) continue;
+      const RenderPipeline* pipe = shadow_pipeline(d, made);
+      if (!pipe) continue;
+      block = d.c;
+      auto put = [&](int reg, const float (&v)[4]) {
+        if (reg >= 0 && size_t(reg + 1) * 4 <= block.size()) std::memcpy(&block[size_t(reg) * 4], v, 16);
+      };
+      for (int i = 0; i < 4; ++i) {
+        float v[4] = {clip[i][0], clip[i][1], clip[i][2], clip[i][3]};
+        if (d.clip_reg >= 0) {  // object -> view -> map
+          const float* o = &d.c[size_t(d.view_reg) * 4];
+          for (int k = 0; k < 4; ++k)
+            v[k] = clip[i][0] * o[k] + clip[i][1] * o[4 + k] + clip[i][2] * o[8 + k] + (k == 3 ? clip[i][3] : 0.0f);
+        }
+        put((d.clip_reg >= 0 ? d.clip_reg : d.proj_reg) + i, v);
+      }
+      put(d.zadjust_reg, {0, 0, 0, 0});
+      const uint64_t hash = XXH3_64bits(d.shared, sizeof(d.shared));
+      auto [it, fresh] = shared_at.try_emplace(hash, 0);
+      if (fresh) {
+        it->second = const_alloc(sizeof(d.shared));
+        if (it->second == UINT64_MAX) break;
+        std::memcpy(cbase + it->second, d.shared, sizeof(d.shared));
+      }
+      InterpDraw note;
+      note.vs = d.recipe.vs ^ 0x53554E00u ^ uint64_t(m);
+      note.prim = 4;
+      note.count = d.count;
+      note.tex0 = d.tex0;
+      note.vp = uint32_t(c.vp[0]) << 16 ^ uint32_t(c.vp[1]);
+      std::memcpy(note.regs, d.regs, sizeof(note.regs));
+      note.skin = d.skin; note.skin_n = d.skin_n;
+      if (!effect_constants(block.data(), uint32_t(block.size() * 4), d.ps_consts, it->second, &note)) break;
+      if (pipe != bound) g.cmd->setPipeline(pipe);
+      bound = pipe;
+      const RenderInputSlot slot(0, d.stride);
+      g.cmd->setVertexBuffers(0, &d.vertices, 1, &slot);
+      g.cmd->setIndexBuffer(&d.indices);
+      g.cmd->drawIndexedInstanced(d.count, 1, 0, 0, 0);
+      ++drawn;
+    }
+  }
+  g.cmd->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(g_sun.map.get(), RenderTextureLayout::SHADER_READ));
+  prof_mark(fmt::format("sun shadow maps ({} draws)", drawn));
+  NTRACE("sun shadows: {} casters, {} draws, {} pipelines", g_casters.size(), drawn, g_sun.pipes.size());
+
+  // Onto the picture.
+  effect_view(c.vp);
+  const float strength = 0.75f * float(REXCVAR_GET(ge_sun_shadows_strength));
+  const float k[10][4] = {{c.vp[0], c.vp[1], c.vp[2], c.vp[3]},
+                         {c.px, c.py, std::min(strength, 1.0f), sun.reach},
+                         {float(g_sun.dist_slot), float(g_sun.map_slot), 3000.0f, 4500.0f},
+                         {rows[0][0], rows[0][1], rows[0][2], rows[0][3]},
+                         {rows[1][0], rows[1][1], rows[1][2], rows[1][3]},
+                         {rows[2][0], rows[2][1], rows[2][2], rows[2][3]},
+                         {mid[0][0], mid[0][1], mid[0][2], 0},
+                         {mid[1][0], mid[1][1], mid[1][2], 0},
+                         {mid_z, kShadowDepth, float(kShadowSize), sun.level_reach},
+                         {mid[2][0], mid[2][1], mid[2][2], mid[2][3]}};
+  InterpDraw note;
+  note.vs = 0x53554E53u;
+  note.vp = uint32_t(c.vp[0]) << 16 ^ uint32_t(c.vp[1]);
+  if (effect_constants(&k[0][0], sizeof(k), 0, 0, &note)) {
+    g.cmd->setPipeline(g_sun.draw_pipe.get());
+    g.cmd->drawInstanced(3, 1, 0, 0);
+  }
+  prof_mark("sun shadows");
+}
+
+// --- Bloom (ge_bloom) ---------------------------------------------------------
+//
+// The bright parts of the world's picture at half size, halved again and again
+// and added back up from the smallest: a glow that is wide and smooth, laid
+// over the picture as light (screen blend: it never washes past white). Before
+// the gun and the HUD, which stay sharp.
+constexpr uint32_t kBloomLevels = 8;
+constexpr char kBloomShader[] = R"(
+struct Consts { int4 to; int2 from; float amount; float spare; };  // to: x, y, width, height to write
+#ifdef VULKAN
+[[vk::push_constant]] ConstantBuffer<Consts> c;
+#else
+ConstantBuffer<Consts> c : register(b0);
+#endif
+Texture2D<float4> src : register(t0);
+Texture2D<float4> small : register(t1);
+[[vk::image_format("rgba16f")]] RWTexture2D<float4> dst : register(u2);
+float3 at(int2 p) { return src.Load(int3(clamp(p, 0, c.from - 1), 0)).rgb; }
+
+#if PASS == 0
+float3 bright(float3 v) {
+  const float m = max(v.r, max(v.g, v.b));
+  // (The picture stops at white, so what is nearly white counts for more: a lamp is far brighter than a wall.)
+  return v * smoothstep(0.62, 0.95, m) * (1.0 + 7.0 * pow(m, 8.0));
+}
+#else
+float3 bright(float3 v) { return v; }
+#endif
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+  if (any(int2(id.xy) >= c.to.zw)) return;
+  const int2 p = int2(id.xy) + c.to.xy;
+#if PASS < 2
+  // Half the size: 4x4 of the larger, weighted 1 3 3 1 each way.
+  static const float k[4] = {0.125, 0.375, 0.375, 0.125};
+  float3 sum = 0.0;
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 4; ++x) sum += bright(at(p * 2 + int2(x, y) - 1)) * k[x] * k[y];
+  dst[p] = float4(sum, 1.0);
+#else
+  // This size plus the next smaller one, smoothed as it grows (the same weights, seen from here).
+  const int2 odd = p & 1;
+  float3 sum = 0.0;
+  int2 size;
+  small.GetDimensions(size.x, size.y);
+  static const float even_[3] = {0.3125, 0.625, 0.0625}, odd_[3] = {0.0625, 0.625, 0.3125};
+  const int2 mid = p >> 1;
+  for (int y = 0; y < 3; ++y)
+    for (int x = 0; x < 3; ++x)
+      sum += small.Load(int3(clamp(mid + int2(x, y) - 1, 0, size - 1), 0)).rgb *
+             (odd.x ? odd_[x] : even_[x]) * (odd.y ? odd_[y] : even_[y]);
+  dst[p] = float4(at(p) + sum * c.amount, 1.0);
+#endif
+}
+)";
+constexpr char kBloomPixelShader[] = R"(
+struct Consts { float amount; };
+#ifdef VULKAN
+[[vk::push_constant]] ConstantBuffer<Consts> c;
+#else
+ConstantBuffer<Consts> c : register(b0, space1);
+#endif
+Texture2D<float4> glow : register(t0);
+Texture2D<float4> whole : register(t1);  // the smallest size
+float4 main(float4 p : SV_Position) : SV_Target0 {  // half size -> full, between its pixels
+  int2 size;
+  glow.GetDimensions(size.x, size.y);
+  const float2 t = p.xy * 0.5 - 0.5;
+  const int2 b = int2(floor(t));
+  const float2 f = t - b;
+#define G(x, y) glow.Load(int3(clamp(b + int2(x, y), 0, size - 1), 0)).rgb
+  const float3 v = lerp(lerp(G(0, 0), G(1, 0), f.x), lerp(G(0, 1), G(1, 1), f.x), f.y);
+  // Less where the whole view is bright (snow, sky): eyes get used to it, and a lamp there doesn't glow.
+  int2 n;
+  whole.GetDimensions(n.x, n.y);
+  float mean = 0.0;
+  for (int y = 0; y < 4; ++y)
+    for (int x = 0; x < 4; ++x) mean += dot(whole.Load(int3((int2(x, y) * 2 + 1) * n / 8, 0)).rgb, 1.0 / 48.0);
+  const float3 e = v * c.amount / (1.0 + 14.0 * mean);
+  return float4(1.0 - exp(-e), 1.0);
+}
+)";
+struct BloomConsts { int32_t to[4], from[2]; float amount, spare; };
+struct BloomPass {
+  bool failed = false;
+  uint32_t levels = 0;
+  std::unique_ptr<RenderPipelineLayout> layout, draw_layout;
+  std::unique_ptr<RenderShader> shaders[3], vs, ps;
+  std::unique_ptr<RenderPipeline> pipes[3], draw_pipe;
+  std::unique_ptr<RenderTexture> picture, down[kBloomLevels], up[kBloomLevels];
+  std::unique_ptr<RenderDescriptorSet> down_sets[kBloomLevels], up_sets[kBloomLevels], draw_set;
+  uint32_t w[kBloomLevels], h[kBloomLevels];
+} g_bloom;
+
+RenderDescriptorSetBuilder bloom_set_builder() {
+  RenderDescriptorSetBuilder sb;
+  sb.begin();
+  sb.addTexture(0);
+  sb.addTexture(1);
+  sb.addReadWriteTexture(2);
+  sb.end();
+  return sb;
+}
+
+bool bloom_ensure() {
+  BloomPass& b = g_bloom;
+  if (b.draw_pipe) return true;
+  if (b.failed) return false;
+  b.failed = true;  // until it is up
+  const std::string head = g_vulkan ? "#define VULKAN 1\n" : "";
+  RenderPipelineLayoutBuilder lb;
+  lb.begin();
+  lb.addPushConstant(0, 0, sizeof(BloomConsts), RenderShaderStageFlag::COMPUTE);
+  lb.addDescriptorSet(bloom_set_builder());
+  lb.end();
+  b.layout = lb.create(g.device.get());
+  for (int i = 0; i < 3; ++i) {
+    b.shaders[i] = effect_shader("bloom", head + "#define PASS " + std::to_string(i) + "\n" + kBloomShader, L"cs_6_0");
+    if (!b.shaders[i]) return false;
+    b.pipes[i] = g.device->createComputePipeline(RenderComputePipelineDesc(b.layout.get(), b.shaders[i].get(), 8, 8, 1));
+    if (!b.pipes[i]) return false;
+  }
+  b.vs = effect_shader("bloom", kAoVertexShader, L"vs_6_0");
+  b.ps = effect_shader("bloom", head + kBloomPixelShader, L"ps_6_0");
+  if (!b.vs || !b.ps) return false;
+  b.picture = g.device->createTexture(RenderTextureDesc::Texture2D(g_scene_w, g_scene_h, 1, kSceneFormat));
+  if (!b.picture) return false;
+  b.levels = 0;
+  for (uint32_t w = (g_scene_w + 1) / 2, h = (g_scene_h + 1) / 2; b.levels < kBloomLevels && h >= 10; w = (w + 1) / 2, h = (h + 1) / 2) {
+    const RenderTextureDesc desc = RenderTextureDesc::Texture2D(w, h, 1, RenderFormat::R16G16B16A16_FLOAT, kStorageTexture);
+    b.w[b.levels] = w;
+    b.h[b.levels] = h;
+    b.down[b.levels] = g.device->createTexture(desc);
+    b.up[b.levels] = g.device->createTexture(desc);
+    if (!b.down[b.levels] || !b.up[b.levels]) return false;
+    ++b.levels;
+  }
+  if (b.levels < 2) return false;
+  for (uint32_t i = 0; i < b.levels; ++i) {
+    b.down_sets[i] = bloom_set_builder().create(g.device.get());
+    const RenderTexture* from = i ? b.down[i - 1].get() : b.picture.get();
+    b.down_sets[i]->setTexture(0, from, RenderTextureLayout::SHADER_READ);
+    b.down_sets[i]->setTexture(1, from, RenderTextureLayout::SHADER_READ);
+    b.down_sets[i]->setTexture(2, b.down[i].get(), RenderTextureLayout::GENERAL);
+    if (i + 1 == b.levels) break;
+    b.up_sets[i] = bloom_set_builder().create(g.device.get());
+    b.up_sets[i]->setTexture(0, b.down[i].get(), RenderTextureLayout::SHADER_READ);
+    b.up_sets[i]->setTexture(1, i + 2 == b.levels ? b.down[i + 1].get() : b.up[i + 1].get(), RenderTextureLayout::SHADER_READ);
+    b.up_sets[i]->setTexture(2, b.up[i].get(), RenderTextureLayout::GENERAL);
+  }
+  RenderDescriptorSetBuilder sb;
+  sb.begin();
+  sb.addTexture(0);
+  sb.addTexture(1);
+  sb.end();
+  b.draw_set = sb.create(g.device.get());
+  b.draw_set->setTexture(0, b.up[0].get(), RenderTextureLayout::SHADER_READ);
+  b.draw_set->setTexture(1, b.down[b.levels - 1].get(), RenderTextureLayout::SHADER_READ);
+  RenderPipelineLayoutBuilder db;
+  db.begin();
+  db.addPushConstant(0, 1, 16, RenderShaderStageFlag::PIXEL);
+  db.addDescriptorSet(sb);
+  db.end();
+  b.draw_layout = db.create(g.device.get());
+  RenderGraphicsPipelineDesc d;
+  d.pipelineLayout = b.draw_layout.get();
+  d.vertexShader = b.vs.get();
+  d.pixelShader = b.ps.get();
+  d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+  d.cullMode = RenderCullMode::NONE;
+  d.multisampling = g.msaa;
+  d.renderTargetFormat[0] = kSceneFormat;
+  d.renderTargetCount = 1;
+  d.depthTargetFormat = kDepthFormat;
+  RenderBlendDesc blend = RenderBlendDesc::Copy();  // glow + picture x (1 - glow), its alpha untouched
+  blend.blendEnabled = true;
+  blend.srcBlend = RenderBlend::ONE;
+  blend.dstBlend = RenderBlend::INV_SRC_COLOR;
+  blend.srcBlendAlpha = RenderBlend::ZERO;
+  blend.dstBlendAlpha = RenderBlend::ONE;
+  d.renderTargetBlend[0] = blend;
+  b.draw_pipe = g.device->createGraphicsPipeline(d);
+  if (!pipeline_valid(b.draw_pipe.get())) { b.draw_pipe.reset(); return false; }
+  b.failed = false;
+  return true;
+}
+
+void bloom(const float (&vp)[4]) {
+  if (!bloom_ensure()) return;
+  BloomPass& b = g_bloom;
+  copy_scene_to(b.picture.get());
+  g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(b.picture.get(), RenderTextureLayout::SHADER_READ));
+  g.cmd->setComputePipelineLayout(b.layout.get());
+  // Each size only where this view is (split screen draws two or more).
+  auto pass = [&](uint32_t pipe, RenderDescriptorSet* set, RenderTexture* out, uint32_t i, uint32_t fw, uint32_t fh, float amount) {
+    BloomConsts c{};
+    const float scale = 1.0f / float(2u << i);
+    c.to[0] = int32_t(vp[0] * scale);
+    c.to[1] = int32_t(vp[1] * scale);
+    c.to[2] = std::min(int32_t(std::ceil((vp[0] + vp[2]) * scale)), int32_t(b.w[i])) - c.to[0];
+    c.to[3] = std::min(int32_t(std::ceil((vp[1] + vp[3]) * scale)), int32_t(b.h[i])) - c.to[1];
+    c.from[0] = int32_t(fw);
+    c.from[1] = int32_t(fh);
+    c.amount = amount;
+    g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(out, RenderTextureLayout::GENERAL));
+    g.cmd->setPipeline(b.pipes[pipe].get());
+    g.cmd->setComputePushConstants(0, &c, 0, sizeof(c));
+    g.cmd->setComputeDescriptorSet(set, 0);
+    g.cmd->dispatch(uint32_t(c.to[2] + 7) / 8, uint32_t(c.to[3] + 7) / 8, 1);
+    g.cmd->barriers(RenderBarrierStage::COMPUTE | RenderBarrierStage::GRAPHICS, RenderTextureBarrier(out, RenderTextureLayout::SHADER_READ));
+  };
+  for (uint32_t i = 0; i < b.levels; ++i)
+    pass(i ? 1 : 0, b.down_sets[i].get(), b.down[i].get(), i, i ? b.w[i - 1] : g_scene_w, i ? b.h[i - 1] : g_scene_h, 0.0f);
+  for (int i = int(b.levels) - 2; i >= 0; --i) pass(2, b.up_sets[i].get(), b.up[i].get(), uint32_t(i), b.w[i], b.h[i], 0.9f);
+  effect_view(vp);
+  const float amount[4] = {0.35f * float(REXCVAR_GET(ge_bloom_strength)), 0, 0, 0};
+  g.cmd->setGraphicsPipelineLayout(b.draw_layout.get());
+  g.cmd->setGraphicsPushConstants(0, amount, 0, sizeof(amount));
+  g.cmd->setGraphicsDescriptorSet(b.draw_set.get(), 0);
+  g.cmd->setPipeline(b.draw_pipe.get());
+  g.cmd->drawInstanced(3, 1, 0, 0);
+  prof_mark("bloom");
+}
+
+// The scene targets are about to be made again (Anti-Aliasing changed; no frame is in flight).
+void scene_effects_reset() {
+  ao_reset();
+  g_bloom = {};
+  g_sun.draw_pipe.reset();
+  g_sun.dist = nullptr;
+  g_sun.failed = false;
+}
+
 // Before a clear of the scene's depth: `depth_only` is the one between the
 // world and the gun.
-void ambient_shadows(bool depth_only) {
+void scene_effects(bool depth_only) {
   const AoView view = g_ao_view;
   g_ao_view = {};
   constexpr uint32_t kMinDraws = 4;  // (the sky has a depth clear of its own after it)
-  if (!depth_only || !view.camera || view.draws < kMinDraws || !g_depth_copy || !REXCVAR_GET(ge_ambient_shadows)) return;
+  struct Done { ~Done() { g_casters.clear(); } } done;
+  if (!depth_only || !view.camera || view.draws < kMinDraws) return;
   if (g32(0x82423E00u) == 90u || gmem()[0x82F0DF11u] != 0) return;  // the front end; original graphics
-  const bool first = !g_ao.draw_pipe;
-  if (!ao_ensure()) return;
-  if (first) REXKRNL_INFO("GENATIVE ambient shadows: {}x{}, depth {} {}, projection {} {}, viewport {} {} {} {}", g_scene_w, g_scene_h,
-                          view.a, view.b, view.px, view.py, view.vp[0], view.vp[1], view.vp[2], view.vp[3]);
-  AoConsts c;
+  AoConsts c{};
   std::memcpy(c.vp, view.vp, sizeof(c.vp));
   c.vp[0] = std::clamp(std::floor(c.vp[0]), 0.0f, float(g_scene_w));
   c.vp[1] = std::clamp(std::floor(c.vp[1]), 0.0f, float(g_scene_h));
@@ -7912,36 +8716,24 @@ void ambient_shadows(bool depth_only) {
   c.vp[3] = std::min(std::ceil(c.vp[3]), float(g_scene_h) - c.vp[1]);
   if (c.vp[2] < 8 || c.vp[3] < 8) return;
   c.a = view.a; c.b = view.b; c.px = view.px; c.py = view.py;
-  c.radius = 70.0f;
-  c.strength = 3.2f * float(REXCVAR_GET(ge_ambient_shadows_strength));
-  c.fade_from = 2000.0f;
-  c.fade_to = 4000.0f;
-  AoPass& ao = g_ao;
-  RenderTexture* out[3] = {ao.dist.get(), ao.raw.get(), ao.smooth.get()};
-  g.cmd->barriers(RenderBarrierStage::COMPUTE, {RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::SHADER_READ),
-                                                RenderTextureBarrier(ao.raw.get(), RenderTextureLayout::SHADER_READ)});
-  g.cmd->setComputePipelineLayout(ao.layout.get());
-  for (int i = 0; i < 3; ++i) {
-    g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(out[i], RenderTextureLayout::GENERAL));
-    g.cmd->setPipeline(ao.pipes[i].get());
-    g.cmd->setComputePushConstants(0, &c, 0, sizeof(c));
-    g.cmd->setComputeDescriptorSet(ao.sets[i].get(), 0);
-    g.cmd->dispatch((uint32_t(c.vp[2]) + 7) / 8, (uint32_t(c.vp[3]) + 7) / 8, 1);
-    g.cmd->barriers(i < 2 ? RenderBarrierStage::COMPUTE : RenderBarrierStage::GRAPHICS,
-                    RenderTextureBarrier(out[i], RenderTextureLayout::SHADER_READ));
+  const bool ambient = REXCVAR_GET(ge_ambient_shadows), sun = REXCVAR_GET(ge_sun_shadows);
+  if ((ambient || sun) && g_depth_copy) {
+    const bool first = !g_ao.draw_pipe;
+    if (ao_ensure()) {
+      if (first) REXKRNL_INFO("GENATIVE ambient shadows: {}x{}, depth {} {}, projection {} {}, viewport {} {} {} {}", g_scene_w, g_scene_h,
+                              view.a, view.b, view.px, view.py, view.vp[0], view.vp[1], view.vp[2], view.vp[3]);
+      g.cmd->barriers(RenderBarrierStage::COMPUTE, RenderTextureBarrier(g.scene_depth.get(), RenderTextureLayout::SHADER_READ));
+      g.cmd->setComputePipelineLayout(g_ao.layout.get());
+      ao_pass(0, c);
+      g.bound_fb = nullptr;
+      if (sun) sun_shadows(c);
+      if (ambient) ambient_shadows(c);
+    }
   }
+  if (REXCVAR_GET(ge_bloom)) bloom(c.vp);
   g.bound_fb = nullptr;
   bind_target();  // (puts the depth back to DEPTH_WRITE)
-  const RenderViewport viewport(c.vp[0], c.vp[1], c.vp[2], c.vp[3]);
-  const RenderRect scissor(int32_t(c.vp[0]), int32_t(c.vp[1]), int32_t(c.vp[0] + c.vp[2]), int32_t(c.vp[1] + c.vp[3]));
-  g.cmd->setViewports(&viewport, 1);
-  g.cmd->setScissors(&scissor, 1);
-  g.cmd->setGraphicsPipelineLayout(ao.draw_layout.get());
-  g.cmd->setGraphicsDescriptorSet(ao.draw_set.get(), 0);
-  g.cmd->setPipeline(ao.draw_pipe.get());
-  g.cmd->drawInstanced(3, 1, 0, 0);
   g.layout_bound = false;  // the next draw binds the game's layout again
-  prof_mark("ambient shadows");
 }
 
 // Resolve: the bound target's colour into a texture keyed by the guest
@@ -8229,7 +9021,7 @@ extern "C" REX_FUNC(sub_821974B8) {
                                        (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f));
     }
     if ((flags & 0x30) && g.bound_scene) {
-      ambient_shadows((flags & 1) == 0);
+      scene_effects((flags & 1) == 0);
       depth_will_change();
       g.cmd->clearDepthStencil(true, true, float(ctx.f1.f64), ctx.r9.u32 & 0xFF);
       g.depth_clear = float(ctx.f1.f64);
