@@ -367,6 +367,13 @@ address = 0x820F7A64
 name = "ge_mods_row_lit"
 registers = ["r3", "r26"]
 after_instruction = false
+# Mods > Real Aim: the gun's position is ready at r1+0x60; r14 = the hand, r15 =
+# the weapon, r31 = the hand's record.
+[[midasm_hook]]
+address = 0x820A96A8
+name = "ge_mod_real_aim_gun"
+registers = ["r1", "r14", "r15", "r31"]
+after_instruction = false
 # Mods > Ammo Pickups: f0 = the difficulty's ammo multiplier, just loaded, f13 =
 # the ammo it multiplies. A loose magazine, a weapon, and an ammo box.
 [[midasm_hook]]

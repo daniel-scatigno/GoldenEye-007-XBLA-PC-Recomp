@@ -4016,6 +4016,7 @@ bool ge_on_steam_deck() {
   return deck;
 }
 
+bool ge_real_aim_on(uint8_t* base);  // Mods > Real Aim, below
 namespace {
 int g_pad_look_style = 0;  // the current player's control style (ge_pad_look_style)
 bool g_pad_look_on = false;  // modern look drives the current player's camera this update
@@ -4044,7 +4045,8 @@ void ge_pad_look(PPCRegister& r1, PPCRegister& r18, PPCRegister& f0, PPCRegister
                    p ? LDF32(base, p + GE_OFF_CH_Y) : 0.f);
   }
   g_pad_look_on = false;
-  if (!REXCVAR_GET(ge_pad_modern_look)) {
+  // Real Aim needs the shots in the middle, so the stick turns the view there too.
+  if (!REXCVAR_GET(ge_pad_modern_look) && !ge_real_aim_on(base)) {
     // The game's own look: on a Steam Deck, precise aim gets a gentler stick.
     // The game places the aim crosshair by how far the stick is pushed, so the
     // scale eases off toward full tilt, which still reaches the screen edge.
@@ -7530,6 +7532,97 @@ static bool ge_mod_solo(uint8_t* base) {
   int players = 0;
   for (uint32_t i = 0; i < 4; ++i) players += LD32(base, 0x82F1FA98u + i * 4u) != 0;
   return players == 1 && LD32(base, 0x8307C894u) == 0;
+}
+
+// Mods > Real Aim. While aiming, the gun comes up to the middle of the screen,
+// its sights on the point the shots go to, and the game's red crosshair is not
+// drawn. Only guns with sights that work this way are in the table: the sniper
+// rifle keeps its scope, and knives, grenades, mines and gadgets, a gun in each
+// hand, and the tank keep the game's own aiming. So do control styles that look
+// with the move stick (ge_pad_look leaves those alone): there the crosshair
+// leaves the middle.
+REXCVAR_DEFINE_BOOL(ge_mod_real_aim, false, "Mods",
+                    "Single player: aiming brings the gun's sights to the middle of the screen in "
+                    "place of the crosshair");
+namespace {
+struct RealAimSpot { uint32_t weapon; float x, y, z; };
+// Where each gun is held while aiming, in the units of its own on-screen
+// position (weapon record +4 / +8 / +0xC): right, up, and toward the eye.
+constexpr RealAimSpot kRealAim[] = {
+    {4, 0.f, -7.3f, -24.f},      // PP7
+    {5, 0.f, -7.4f, -24.f},      // PP7 (silenced)
+    {6, 0.f, -8.4f, -22.f},      // DD44 Dostovei
+    {7, 0.f, -10.f, -24.f},      // Klobb
+    {8, -0.6f, -8.4f, -18.f},    // KF7 Soviet
+    {9, 0.f, -10.7f, -28.f},     // ZMG
+    {10, 0.f, -12.6f, -28.f},    // D5K Deutsche
+    {11, 0.f, -12.6f, -28.f},    // D5K (silenced)
+    {12, 0.f, -10.3f, -26.f},    // Phantom
+    {13, 0.f, -15.9f, -26.f},    // US AR33
+    {14, 0.f, -18.3f, -32.f},    // RC-P90
+    {15, 0.f, -8.9f, -19.f},     // Shotgun
+    {16, -1.5f, -14.8f, -19.f},  // Automatic Shotgun
+    {18, 0.f, -9.3f, -26.f},     // Cougar Magnum
+    {19, 0.f, -7.7f, -24.f},     // Golden Gun
+    {20, 0.f, -7.4f, -24.f},     // Silver PP7
+    {21, 0.f, -7.7f, -24.f},     // Gold PP7
+    {22, 0.f, -13.5f, -28.f},    // Moonraker Laser
+};
+const RealAimSpot* real_aim_spot(uint32_t weapon) {
+  for (const RealAimSpot& spot : kRealAim)
+    if (spot.weapon == weapon) return &spot;
+  return nullptr;
+}
+}  // namespace
+
+// The current player is aiming this way now.
+bool ge_real_aim_on(uint8_t* base) {
+  if (!REXCVAR_GET(ge_mod_real_aim)) return false;
+  const uint32_t player = LD32(base, GE_BONDVIEW_CUR);
+  if (!player || LD32(base, player + GE_OFF_AIM_MODE) != 1u || LD32(base, player + GE_OFF_WATCH) != 0u) return false;
+  if (!real_aim_spot(LD32(base, player + 0x928u)) || LD32(base, player + 0xCD0u) != 0u) return false;  // right, left hand
+  if (g_pad_look_style == 1 || g_pad_look_style == 3) return false;
+  if (LD32(base, GE_IN_TANK_FLAG) == 1u && LD32(base, GE_PLAYER_TANK_PROP) != 0u) return false;
+  return ge_mod_solo(base);
+}
+
+// The gun update (sub_820A9090, once a frame for each hand: r14, 0 = right, its
+// record r31) has the gun's position at r1+0x60: its own place on screen plus kick,
+// sway and crouching (5 up and 15 nearer). Moved here, the recoil and the reload
+// go on as usual around it.
+void ge_mod_real_aim_gun(PPCRegister& r1, PPCRegister& r14, PPCRegister& r15, PPCRegister& r31) {
+  using clock = std::chrono::steady_clock;
+  static double raised = 0.0;  // 0 = the game's own place, 1 = at the eye
+  static clock::time_point last{};
+  if (r14.u32 != 0) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base); (void)ctx;
+  const clock::time_point now = clock::now();
+  const double step = std::min(0.1, std::chrono::duration<double>(now - last).count()) / 0.2;  // 0.2 s up or down
+  last = now;
+  raised = ge_real_aim_on(base) ? std::min(1.0, raised + step) : std::max(0.0, raised - step);
+  if (raised <= 0.0) return;
+  const RealAimSpot* spot = real_aim_spot(r15.u32);
+  if (!spot) return;
+  const float part = static_cast<float>(raised * raised * (3.0 - 2.0 * raised));
+  const float want[3] = {spot->x, spot->y, spot->z};
+  // The idle hand sway (worked out anew each frame: moves the gun +0xC0, turns
+  // its front +0xCC and top +0xD8) would take the sights up to two degrees off
+  // the shots; at the eye only a tenth is left. +0x1B8 is the gun's kick.
+  const float steady = 0.9f * part;
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t at = r1.u32 + 0x60u + i * 4u;
+    const float own = LDF32(base, at);
+    const float eye = want[i] + LDF32(base, r31.u32 + 0x1B8u + i * 4u) + 0.1f * LDF32(base, r31.u32 + 0xC0u + i * 4u);
+    STF32(base, at, own + (eye - own) * part);
+  }
+  for (const uint32_t off : {0xCCu, 0xD0u, 0xD8u, 0xE0u}) {  // the front is -Z and the top +Y without sway
+    STF32(base, r31.u32 + off, LDF32(base, r31.u32 + off) * (1.f - steady));
+  }
+}
+
+// Draws the red crosshair (while aiming only).
+extern "C" REX_FUNC(sub_820A64F0) {
+  if (!ge_real_aim_on(base)) __imp__sub_820A64F0(ctx, base);
 }
 
 // Mods > Ammo Pickups. The game multiplies the ammo in a picked-up weapon
