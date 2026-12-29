@@ -12,6 +12,11 @@
 // The line is traced against the level's own collision mesh, as the player's
 // bullets are (sub_8209BED8), and against the doors, objects and guards the
 // game's walk would stop at: their outline (sub_820CDF80) from bottom to top.
+// Glass is its own case. Many panes (all of the Facility's) have no outline at
+// all, others stop the walk like a wall, so a pane is tested as the box of its
+// model where it stands. Bulletproof glass stops sight and bullets as a wall
+// does; glass that breaks stops neither, and a guard's bullet damages it on its
+// way through, as Bond's do.
 // How far guards see, where they look and how well they aim is not changed.
 // Single player only.
 
@@ -20,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <vector>
 
 #include "ge_coop.h"  // GuestFrame
 #include "ge_init.h"  // PPCContext + generated function decls
@@ -58,6 +64,10 @@ constexpr uint32_t kWalkPart = 0x82F65318u;     // f32: how much of the way it g
 constexpr uint32_t kSightStops = 283;           // what stops sight: the game's own flags for it
 constexpr uint32_t kBulletStops = 27;           // ... and for a guard's bullet
 constexpr uint32_t kGuardBulletWalk = 0x8212D958u;  // the walk of sub_8212D5F0 that is the bullet
+
+constexpr uint32_t kGlassTypes[2] = {42, 47};    // object +3: glass, tinted glass
+constexpr uint32_t kNoDamage = 0x00020000u;     // object +8: nothing harms it
+constexpr uint32_t kBulletproof = 0x00104000u;  // object +12: bullets do no harm (0x4000), nor go on (0x100000)
 
 struct Vec { float x, y, z; };
 Vec LoadVec(const uint8_t* base, uint32_t at) { return {LDF(base, at), LDF(base, at + 4), LDF(base, at + 8)}; }
@@ -99,6 +109,66 @@ float LevelClear(PPCContext& ctx, uint8_t* base, const Vec& a, const Vec& b) {
   return std::clamp(((h.x * unit - a.x) * dx + (h.y * unit - a.y) * dy + (h.z * unit - a.z) * dz) / all, 0.0f, 1.0f);
 }
 
+bool IsGlass(const uint8_t* base, uint32_t prop) {
+  if (base[prop] != 1) return false;
+  const uint8_t type = base[LD32(base, prop + 8u) + 3u];
+  return type == kGlassTypes[0] || type == kGlassTypes[1];
+}
+bool Breakable(const uint8_t* base, uint32_t pane) {
+  return !(LD32(base, pane + 8u) & kNoDamage) && !(LD32(base, pane + 12u) & kBulletproof);
+}
+bool Broken(const uint8_t* base, uint32_t pane) { return (base[pane + 2u] & 0x80u) != 0; }
+
+// Where the line from a to b (0-1) enters this pane; 2 = it does not. The box
+// is the model's own (sub_820D4A60: from +4 its least and greatest x, y, z),
+// placed as sub_820DAD58 places the shards: axes at +24, +40, +56, origin +88.
+float IntoPane(PPCContext& ctx, uint8_t* base, uint32_t pane, const Vec& a, const Vec& b) {
+  const uint32_t model = LD32(base, pane + 20u);
+  if (model == 0 || LD32(base, model + 8u) == 0) return 2.0f;
+  uint32_t box;
+  {
+    ge::coop::GuestFrame frame(ctx);
+    ctx.r3.u64 = LD32(base, model + 8u);
+    sub_820D4A60(ctx, base);
+    box = ctx.r3.u32;
+  }
+  if (box == 0) return 2.0f;
+  const Vec at = LoadVec(base, pane + 88u);
+  float in = 0.0f, out = 1.0f;
+  for (uint32_t i = 0; i < 3; ++i) {
+    const Vec axis = LoadVec(base, pane + 24u + i * 16u);
+    const float size = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+    if (!(size > 0.0f)) return 2.0f;
+    const auto along = [&](const Vec& p) {
+      return ((p.x - at.x) * axis.x + (p.y - at.y) * axis.y + (p.z - at.z) * axis.z) / size;
+    };
+    const float slack = 0.5f / std::sqrt(size);  // a pane may have no thickness
+    const float low = LDF(base, box + 4u + i * 8u) - slack, high = LDF(base, box + 8u + i * 8u) + slack;
+    const float pa = along(a), way = along(b) - pa;
+    if (way == 0.0f) {
+      if (pa < low || pa > high) return 2.0f;
+      continue;
+    }
+    const float t1 = (low - pa) / way, t2 = (high - pa) / way;
+    in = std::max(in, std::min(t1, t2));
+    out = std::min(out, std::max(t1, t2));
+  }
+  return in <= out ? in : 2.0f;
+}
+
+// The breakable panes a bullet from a to b goes through before `part`.
+struct Pierced { uint32_t pane; float part; };
+std::vector<Pierced> PanesPierced(PPCContext& ctx, uint8_t* base, const Vec& a, const Vec& b, float part) {
+  std::vector<Pierced> panes;
+  uint32_t prop = LD32(base, kPropList);
+  for (int n = 0; prop != 0 && n < 3000; ++n, prop = LD32(base, prop + 40u)) {
+    const uint32_t pane = LD32(base, prop + 8u);
+    if (pane == 0 || !IsGlass(base, prop) || !Breakable(base, pane) || Broken(base, pane)) continue;
+    if (const float in = IntoPane(ctx, base, pane, a, b); in < part) panes.push_back({pane, in});
+  }
+  return panes;
+}
+
 // The first prop on the way from a to b that the game's walk with these flags
 // would stop at; `part` = how far along (unchanged when none is nearer).
 uint32_t PropOnTheWay(PPCContext& ctx, uint8_t* base, const Vec& a, const Vec& b, uint32_t stops, uint32_t skip1,
@@ -111,6 +181,12 @@ uint32_t PropOnTheWay(PPCContext& ctx, uint8_t* base, const Vec& a, const Vec& b
   uint32_t prop = LD32(base, kPropList);
   for (int n = 0; prop != 0 && n < 3000; ++n, prop = LD32(base, prop + 40u)) {
     if (prop == skip1 || prop == skip2 || LD32(base, prop + 8u) == 0) continue;
+    if (IsGlass(base, prop)) {
+      const uint32_t pane = LD32(base, prop + 8u);
+      if (Breakable(base, pane) || Broken(base, pane)) continue;
+      if (const float in = IntoPane(ctx, base, pane, a, b); in < part) part = in, found = prop;
+      continue;
+    }
     const float px = LDF(base, prop + 12u) - a.x, pz = LDF(base, prop + 20u) - a.z;
     const float near = across > 0.0f ? std::clamp((px * dx + pz * dz) / across, 0.0f, part) : 0.0f;
     const float ox = px - near * dx, oz = pz - near * dz;
@@ -231,28 +307,47 @@ extern "C" REX_FUNC(sub_8212C908) {
 }
 
 // A walk over the floor: f1, f2 from x, z; f3, f4 to x, z; f5, f7 the heights.
-// Only a guard's bullet that stopped at the floor's edge matters here: when
-// that is no wall it flies on, and its end (r1+112 of sub_8212D5F0, 12 below
-// the tile r3 points at) is put where it really stops.
+// Only a guard's bullet matters here. When it stopped at the floor's edge and
+// that is no wall, or at glass that breaks, it flies on, and its end (r1+112 of
+// sub_8212D5F0, 12 below the tile r3 points at) is put where it really stops.
+// Glass it goes through takes the damage the game gives what a guard hits.
 extern "C" REX_FUNC(sub_82112020) {
   if (static_cast<uint32_t>(ctx.lr) != kGuardBulletWalk || !Active(base)) {
     __imp__sub_82112020(ctx, base);
     return;
   }
   const uint32_t tile = ctx.r3.u32;
+  const uint32_t weapon = static_cast<uint32_t>(static_cast<int8_t>(base[ctx.r22.u32 + 128u]));
   const auto f = [](const PPCRegister& r) { return static_cast<float>(r.f64); };
   const Vec a = {f(ctx.f1), f(ctx.f5), f(ctx.f2)}, b = {f(ctx.f3), f(ctx.f7), f(ctx.f4)};
   __imp__sub_82112020(ctx, base);
-  if (ctx.r3.u32 != 0 || LD32(base, kWalkProp) != 0) return;
+  if (ctx.r3.u32 != 0) return;
+  const uint32_t stop = LD32(base, kWalkProp);
+  const bool at_glass = stop != 0 && IsGlass(base, stop) && Breakable(base, LD32(base, stop + 8u));
+  if (stop != 0 && !at_glass) return;
   float part = LevelClear(ctx, base, a, b);
   if (part < 0.0f) return;
+  const auto on_way = [&](float p) { return Vec{a.x + (b.x - a.x) * p, a.y + (b.y - a.y) * p, a.z + (b.z - a.z) * p}; };
   const float length = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + (b.z - a.z) * (b.z - a.z));
   const float walked = LDF(base, kWalkPart);
   const uint32_t prop = PropOnTheWay(ctx, base, a, b, kBulletStops, 0, 0, part);
-  if ((part - walked) * length < 50.0f) return;  // a wall at the floor's edge: as the game has it
+  if (!at_glass && (part - walked) * length < 50.0f) return;  // a wall at the floor's edge: as the game has it
+  for (const Pierced& p : PanesPierced(ctx, base, a, b, part)) {
+    ge::coop::GuestFrame frame(ctx);
+    const Vec hit = on_way(p.part);
+    STF(base, frame.args, hit.x), STF(base, frame.args + 4u, hit.y), STF(base, frame.args + 8u, hit.z);
+    sub_820C9B80(ctx, base);  // the player this counts for, as sub_8212D5F0 asks
+    const uint32_t player = ctx.r3.u32;
+    ctx.r3.s64 = static_cast<int32_t>(weapon);
+    sub_820A10A0(ctx, base);  // its damage, in f1
+    ctx.r3.u64 = p.pane;
+    ctx.r5.u64 = frame.args;
+    ctx.r6.s64 = static_cast<int32_t>(weapon);
+    ctx.r7.u64 = player;
+    sub_820E7F50(ctx, base);
+  }
+  const Vec end = on_way(part);
   ST32(base, kWalkProp, prop);
-  STF(base, tile - 12u, a.x + (b.x - a.x) * part);
-  STF(base, tile - 8u, a.y + (b.y - a.y) * part);
-  STF(base, tile - 4u, a.z + (b.z - a.z) * part);
+  STF(base, tile - 12u, end.x), STF(base, tile - 8u, end.y), STF(base, tile - 4u, end.z);
   ctx.r3.u64 = 1;
 }
