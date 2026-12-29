@@ -109,6 +109,11 @@ Mods on the main menu changes how single player missions play:
                      up and down with the move stick.
   Spawn Multiplier   1x (the game's own), 2x or 3x the soldiers a mission sends
                      in as you play, such as after an alarm.
+  True Line of Sight Off (the game's own) or On: guards see and shoot you
+                     whenever nothing is in the way. In the original they need
+                     a path over the floor to you, so open stairs, balconies
+                     and towers keep you safe. How far they see and how well
+                     they aim stays the same, but expect a harder game.
   The two multipliers take effect from the next mission you start, and so does
   the extra room for bodies. Nothing here
   is used in multiplayer or co-op.

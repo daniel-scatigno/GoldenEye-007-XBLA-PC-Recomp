@@ -834,6 +834,7 @@ std::vector<Row> BuildPage(Page page) {
       rows.push_back(Row{RowKind::Toggle, "Keep Dead Bodies:", "ge_mod_keep_bodies"});
       rows.push_back(Row{RowKind::Toggle, "Real Aim:", "ge_mod_real_aim"});
       AddChoice(rows, "Spawn Multiplier:", "ge_mod_spawns", {{"1x", "1"}, {"2x", "2"}, {"3x", "3"}});
+      rows.push_back(Row{RowKind::Toggle, "True Line of Sight:", "ge_mod_true_sight"});
       AddAction(rows, "Done", [] { g_leave_page = true; });
       break;
     case Page::Bindings1:

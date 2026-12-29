@@ -34,6 +34,7 @@ All of them are in **Mods (Single player)** on the main menu, and start at the o
 - **Real Aim:** aim with the gun's own sights in the middle of the screen, with zoom for every gun and slow walking while aiming; with a gun in each hand, each mouse button fires its own gun
 - **Keep Dead Bodies:** they stay on the ground instead of fading away
 - **Spawn Multiplier:** 1x, 2x or 3x the soldiers a mission sends in as you play
+- **True Line of Sight:** guards see and shoot you whenever nothing is in the way, as in Perfect Dark, also across open stairs and from balconies
 
 ## New in 0.9.9
 
