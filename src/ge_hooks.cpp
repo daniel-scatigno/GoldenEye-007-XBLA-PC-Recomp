@@ -6367,7 +6367,23 @@ void ge_weapon_back(PPCRegister& r1, PPCRegister& r28) {
 REXCVAR_DEFINE_INT32(ge_body_seconds, 10, "Game", "Seconds a dead guard stays before fading");
 // The game spawns a guard only with >= 3 free slots; keep 2 spare for bursts.
 REXCVAR_DEFINE_INT32(ge_body_free_slots, 5, "Debug", "Free guard slots kept by fading the oldest body");
+// Mods > Keep Dead Bodies: they lie until the mission ends, also those a script
+// waits for. When the original game would have removed such a body (90 frames
+// after death) it is retired: its own script stops and it gets a number nobody
+// asks for, so every script finds the guard gone, as it would have. Only Baron
+// Samedi's stage keeps the old way: he is meant to vanish and come back.
+// The oldest body still fades when guard slots or props run short; a stage
+// started with the option on has kBodyRoom more slots.
+REXCVAR_DEFINE_BOOL(ge_mod_keep_bodies, false, "Mods", "Single player: dead bodies stay until the mission ends");
+static bool ge_mod_solo(uint8_t* base);
 namespace {
+constexpr int32_t kStockFade = 90;              // frames from death to removal in the original
+constexpr int32_t kKeepFrames = 100000000;      // "until the mission ends"
+constexpr uint32_t kBodyRoom = 20;
+constexpr int kBodyPropsKept = 60;              // free props left for shots, drops and blasts
+constexpr uint32_t kStageEgyptian = 32;
+constexpr uint32_t kNextChrNum = 0x82C86CE4u;   // the number the next guard made in play gets
+int count_free_props(uint8_t* base);
 constexpr uint32_t kSetupPtr = 0x82F30398u;  // current stage setup; +0x14 = AI list table {list, id}
 constexpr uint32_t kChrSlots = 0x830612F4u;  // guard slots (0x2A4 bytes each), count at +4
 constexpr uint32_t kChrSize = 0x2A4u;
@@ -6392,9 +6408,14 @@ constexpr uint8_t kAiLen[256] = {
 std::array<bool, 256> g_scripted_chrs{};
 uint32_t g_scripted_table = 0;  // the AI list table g_scripted_chrs was read from
 std::vector<std::pair<uint32_t, int>> g_fading_for_slot;  // bodies we started fading, frames left
-// Bodies lying on our timer: chr -> g_body_tick when ge_corpse_linger last kept it.
-// +44 is not a timer while a guard lives, so only bodies seen here count.
-std::unordered_map<uint32_t, uint32_t> g_lying;
+// Bodies lying on our timer. +44 is not a timer while a guard lives, so only
+// bodies seen here count.
+struct LyingBody {
+  uint32_t tick = 0;     // g_body_tick when ge_corpse_linger last kept it
+  int32_t age = 0;       // frames it has lain
+  bool retired = false;  // gone for the scripts (Keep Dead Bodies)
+};
+std::unordered_map<uint32_t, LyingBody> g_lying;
 uint32_t g_body_tick = 0;
 
 bool in_ram(uint32_t a) { return a >= 0x40000000u && a < 0x9F000000u; }
@@ -6437,6 +6458,19 @@ void scan_scripted_chrs(uint8_t* base) {
 }
 }  // namespace
 
+namespace {
+bool keep_bodies(uint8_t* base) { return REXCVAR_GET(ge_mod_keep_bodies) && ge_mod_solo(base); }
+
+// The body stays, but is gone for every script: its own stops, and it gets a
+// number nobody asks for.
+void retire_body(uint8_t* base, uint32_t chr) {
+  ST32(base, chr + 0x104u, 0u);
+  const uint32_t fresh = LD32(base, kNextChrNum);
+  ST32(base, kNextChrNum, fresh + 1u);
+  ST16(base, chr, static_cast<uint16_t>(fresh));
+}
+}  // namespace
+
 // Called each frame (input poll): when fewer than ge_body_free_slots guard slots
 // are free, the oldest lying body starts its fade so reinforcements can come.
 void ge_corpse_slots_tick(uint8_t* base) {
@@ -6453,16 +6487,20 @@ void ge_corpse_slots_tick(uint8_t* base) {
     if (LD32(base, slots + i * kChrSize + 0x1Cu) == 0) ++free_slots;  // no model: free
   uint32_t oldest = 0;
   int32_t oldest_t = INT32_MIN;
+  bool oldest_seen = true;  // one out of sight goes first
   for (auto it = g_lying.begin(); it != g_lying.end();) {
     const uint32_t chr = it->first;
     const int32_t t = static_cast<int32_t>(LD32(base, chr + 44u));
-    if (g_body_tick - it->second > 3u || LD32(base, chr + 0x1Cu) == 0 || t > -2) {
+    if (g_body_tick - it->second.tick > 3u || LD32(base, chr + 0x1Cu) == 0 || t > -2) {
       it = g_lying.erase(it);
       continue;
     }
-    if (t > oldest_t) {  // our timer counts up towards -1: the highest lay longest
+    const uint32_t prop = LD32(base, chr + 0x18u);
+    const bool seen = prop != 0 && (base[prop + 1u] & 2u) != 0;  // on screen
+    if (seen != oldest_seen ? !seen : t > oldest_t) {  // our timer counts up towards -1: the highest lay longest
       oldest_t = t;
       oldest = chr;
+      oldest_seen = seen;
     }
     ++it;
   }
@@ -6475,8 +6513,11 @@ void ge_corpse_slots_tick(uint8_t* base) {
       ++it;
     }
   }
-  if (oldest && free_slots + pending < REXCVAR_GET(ge_body_free_slots)) {
-    REXKRNL_INFO("GEBODIES {} guard slots free: chr {} fades now", free_slots + pending,
+  const bool props_short = oldest && pending == 0 && REXCVAR_GET(ge_mod_keep_bodies) &&
+                           count_free_props(base) < kBodyPropsKept;
+  if (oldest && (props_short || free_slots + pending < REXCVAR_GET(ge_body_free_slots))) {
+    REXKRNL_INFO("GEBODIES {} guard slots free{}: chr {} fades now", free_slots + pending,
+                 props_short ? ", few props left" : "",
                  static_cast<int16_t>(LD16(base, oldest)));
     ST32(base, oldest + 44u, 0u);  // start the stock fade (90 frames)
     g_fading_for_slot.emplace_back(oldest, 180);
@@ -6490,23 +6531,52 @@ bool ge_corpse_linger(PPCRegister& r3) {
   const int32_t t = static_cast<int32_t>(LD32(base, chr + 44u));
   if (t >= 0) return false;  // fading: the game's own code
   const int16_t num = static_cast<int16_t>(LD16(base, chr));
-  if (num >= 0 && num < 256 && g_scripted_chrs[num]) {  // a script waits for it
+  const bool scripted = num >= 0 && num < 256 && g_scripted_chrs[num];
+  const bool keep = keep_bodies(base) &&
+                    !(scripted && LD32(base, GE_CURRENT_STAGE) == kStageEgyptian);
+  if (scripted && !keep) {  // a script waits for it
     if (t == -1) REXKRNL_INFO("GEBODIES chr {} died: a script waits for it, fades at once", num);
     return false;
   }
-  const int32_t linger = std::clamp(REXCVAR_GET(ge_body_seconds), 0, 600) * 60;
+  const int32_t linger = keep ? kKeepFrames : std::clamp(REXCVAR_GET(ge_body_seconds), 0, 600) * 60;
   if (t == -1) {  // just died
-    REXKRNL_INFO("GEBODIES chr {} died: lies {} s", num, linger / 60);
+    if (keep)
+      REXKRNL_INFO("GEBODIES chr {} died: stays{}", num, scripted ? " (a script waits for it)" : "");
+    else
+      REXKRNL_INFO("GEBODIES chr {} died: lies {} s", num, linger / 60);
     if (linger == 0) return false;
     ST32(base, chr + 44u, static_cast<uint32_t>(-2 - linger));
-    g_lying[chr] = g_body_tick;
+    g_lying[chr] = LyingBody{g_body_tick};
     return true;
   }
-  const int32_t clock = static_cast<int32_t>(LD32(base, 0x82F1E710u));  // frames this tick
-  const int32_t next = t + std::max(clock, 1);
+  const int32_t clock = std::max(static_cast<int32_t>(LD32(base, 0x82F1E710u)), 1);  // frames this tick
+  const int32_t next = std::max(t, -2 - linger) + clock;  // (the option was turned off: the usual time from now)
   ST32(base, chr + 44u, static_cast<uint32_t>(next >= -1 ? 0 : next));
-  g_lying[chr] = g_body_tick;
+  LyingBody& body = g_lying[chr];
+  body.tick = g_body_tick;
+  body.age = std::min(body.age + clock, kKeepFrames);
+  if (keep && !body.retired && body.age >= kStockFade) {
+    body.retired = true;
+    retire_body(base, chr);
+  }
   return true;
+}
+
+// Before the game looks whether a guard is to be removed (+18 bit 0x20). Where
+// guards keep coming (Surface 2), a dying one's own script asks for that once
+// he is out of sight. Keep Dead Bodies: he is retired instead.
+void ge_corpse_stay(PPCRegister& r31) {
+  uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  const uint32_t chr = r31.u32;
+  const uint16_t flags = LD16(base, chr + 18u);
+  if (!(flags & 0x20u) || !keep_bodies(base) || LD32(base, GE_CURRENT_STAGE) == kStageEgyptian) return;
+  const uint8_t action = base[chr + 7u];
+  const bool dying = action == 4u;
+  const bool lying = action == 5u && static_cast<int32_t>(LD32(base, chr + 44u)) < 0;  // not faded
+  if (!dying && !lying) return;
+  REXKRNL_INFO("GEBODIES chr {} stays: its script wanted it gone", static_cast<int16_t>(LD16(base, chr)));
+  ST16(base, chr + 18u, static_cast<uint16_t>(flags & ~0x20u));
+  retire_body(base, chr);
 }
 
 // Multiplayer character select (menu 16, sub_820FBAB0). The game takes left /
@@ -7953,12 +8023,13 @@ void ge_mod_guards_stage_loaded(PPCContext& ctx, uint8_t* base) {
                LD32(base, GE_CURRENT_STAGE), guards.size(), times, copies, no_spot, count_free_props(base));
 }
 
-// A stage loads: room for as many times the guards made in play, and for the
-// copies of those it starts with. Set here once, so that the sizes agree
+// A stage loads: room for as many times the guards made in play, for the copies
+// of those it starts with, and for bodies that stay. Set here once, so that the sizes agree
 // whatever the settings are later.
 void ge_mod_spawn_slots(PPCRegister& r11) {
   g_spawn_repeating = g_spawn_full = false;
   g_spawn_room = 10u * uint32_t(spawn_times() - 1);
+  if (REXCVAR_GET(ge_mod_keep_bodies)) g_spawn_room += kBodyRoom;
   if (const int times = guard_times(); times > 1) {
     PPCContext* ctx; uint8_t* base; getcb(ctx, base);
     g_spawn_room += uint32_t(times - 1) * setup_guards_to_copy(*ctx, base);

@@ -90,6 +90,11 @@ Mods on the main menu changes how single player missions play:
                      level from its start. Hostages, scientists and the story's
                      characters stay as they are, and a soldier with no room
                      beside him is not copied.
+  Keep Dead Bodies   Off (they fade after ten seconds) or On: they stay until
+                     the mission ends. Where a mission sends in many soldiers,
+                     the oldest bodies, those out of sight first, still fade
+                     to make room. In Egyptian, Baron Samedi and the others
+                     the mission waits for vanish as they always did.
   Real Aim           Off (the game's own) or On: aiming brings the gun up to the
                      middle of the screen and you aim with its sights, with no
                      red crosshair. Every gun zooms in: pistols the least, then
@@ -104,7 +109,8 @@ Mods on the main menu changes how single player missions play:
                      up and down with the move stick.
   Spawn Multiplier   1x (the game's own), 2x or 3x the soldiers a mission sends
                      in as you play, such as after an alarm.
-  The two multipliers take effect from the next mission you start. Nothing here
+  The two multipliers take effect from the next mission you start, and so does
+  the extra room for bodies. Nothing here
   is used in multiplayer or co-op.
 
 Help & Options on the main menu holds the PC settings:

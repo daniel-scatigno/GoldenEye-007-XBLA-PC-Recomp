@@ -884,6 +884,13 @@ name = "ge_corpse_linger"
 registers = ["r3"]
 after_instruction = false
 return_on_true = true
+# Mods > Keep Dead Bodies: a script's wish to remove a dead guard (the test of
+# +18 bit 0x20 in the guards' tick, sub_8211E840).
+[[midasm_hook]]
+address = 0x8211E9B8
+name = "ge_corpse_stay"
+registers = ["r31"]
+after_instruction = false
 
 # Character select pictures (ge_portraits.cpp): new slots after the game loads its
 # own, and the four users of the picture table at 0x83066B58 switched to ours.
